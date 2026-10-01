@@ -1,0 +1,17 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "/orcd/data/flavell/001/g5ht/DATA"
+		},
+		{
+			"path": "../g5ht-pipeline"
+		},
+		{
+			"path": "../wholistic_registration"
+		}
+	],
+	"settings": {}
+}

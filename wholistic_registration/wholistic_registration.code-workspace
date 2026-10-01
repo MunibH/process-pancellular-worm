@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "../g5ht-pipeline"
+		},
+		{
+			"path": "/orcd/data/flavell/001/g5ht/DATA/"
+		},
+		{
+			"path": "."
+		}
+	],
+	"settings": {}
+}
