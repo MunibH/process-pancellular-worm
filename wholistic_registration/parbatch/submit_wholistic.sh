@@ -47,10 +47,12 @@ echo "gpu(s)      = ${CUDA_VISIBLE_DEVICES:-none}"
 echo "extra args  = ${EXTRA_ARGS:-none}"
 echo "time        = $(date)"
 echo "-------------------------------------------------------------------------------"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || echo "nvidia-smi: no GPU visible"
 
 # ---- fine-tune exactly one dataset (selected by the array task id) ----
 # Slurm reindexes the allocated GPU, so the visible device is always id 0.
-uv run python parbatch/run_wholistic.py \
+# --no-sync: never (re)install from compute nodes; array tasks would race on the shared venv.
+uv run --no-sync python parbatch/run_wholistic.py \
     --manifest "$MANIFEST" \
     --index "$SLURM_ARRAY_TASK_ID" \
     --gpu 0 \

@@ -399,8 +399,11 @@ def _rigid_affine_zncc(fixed_rfp_vol, moving_rfp_vol):
     Returns None if the registration fails.
     """
     import itk
+    from registration.data import DEFAULT_SPACING_XYZ  # (0.36, 0.36, 1.08) um, g5ht_common/imaging.py
     fixed_image = itk.image_from_array(np.ascontiguousarray(fixed_rfp_vol.astype(np.float32)))
     moving_image = itk.image_from_array(np.ascontiguousarray(moving_rfp_vol.astype(np.float32)))
+    for img in (fixed_image, moving_image):
+        img.SetSpacing([float(v) for v in DEFAULT_SPACING_XYZ])
     parameter_object = itk.ParameterObject.New()
     parameter_object.AddParameterMap(parameter_object.GetDefaultParameterMap('rigid', 2))
     parameter_object.AddParameterMap(parameter_object.GetDefaultParameterMap('affine', 2))

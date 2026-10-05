@@ -11,7 +11,7 @@ Raw `.nd2` recordings go through five phases:
    (`wholistic_registration`).
 3. **Packaging and validation:** registered TIFFs become a Zarr store, NIR behavior is
    synced and processed, and registration is validated (`g5ht-pipeline`).
-4. **Preprocessing:** ratiometric dR/R0 preprocessing with reliability QC (`g5ht-analysis`).
+4. **Preprocessing:** clean per-voxel dR/R0 with bad-frame/voxel masks, encounter-aligned baselines and the Preprocess Studio app (`g5ht-analysis/g5ht_preproc`).
 5. **Analysis:** behavior ↔ 5-HT analyses and registration-quality checks (`g5ht-analysis`).
 
 The three sub-projects used to be separate checkouts under `~/code/`. They now live together
@@ -27,7 +27,8 @@ g5ht/
 ├── g5ht.code-workspace          ← VS Code workspace with all three projects + DATA
 ├── g5ht_common/                 ← shared, stdlib-only helpers (importable from every venv)
 │   ├── paths.py                 ←   REPO_ROOT, PIPELINE_DIR, DATASETS_TXT, NOISE_TIF, SEGMENT_DIR
-│   └── datasets.py              ←   datasets.txt parsing, dataset_dir / get_output_dir
+│   ├── datasets.py              ←   datasets.txt parsing, dataset_dir / get_output_dir
+│   └── imaging.py               ←   voxel size (0.36, 0.36, 1.08) µm and z ratio 3.0
 │
 ├── g5ht-pipeline/               ← [git] confocal processing, Zarr export, NIR, validation
 │   ├── datasets.txt             ←   ★ the dataset registry used by EVERY stage (see below)
@@ -44,6 +45,7 @@ g5ht/
 │   ├── tiff_to_zarr.py          ←   registered TIFF series → <reg_type>.zarr
 │   ├── validate_processed_output.py ← per-dataset QC figures/metrics (validation/)
 │   ├── check_status.py          ←   CSV report of processing status for every .nd2
+│   ├── registration/            ←   elastix presets, registration benchmark + selection (README.md)
 │   ├── nir/                     ←   NIR behavior package: sync, segmentation, orient, locomotion, posture
 │   ├── segment/                 ←   segmentation model code + weights (DeepLab MIP, U-Net NIR)
 │   ├── utils.py, plot_utils.py, grid_utils.py, benchmark*.py, quantify_roi*.py, ...
@@ -59,10 +61,15 @@ g5ht/
 └── g5ht-analysis/               ← [git] preprocessing + analysis
     ├── batch/                   ←   Slurm array launcher for preprocessing
     ├── run_preprocess.py        ←   CLI: preprocess one dataset / a datasets.txt section
-    ├── preprocess_steps/        ←   step0 (config) … step5 (save) preprocessing pipeline
-    ├── preprocess_tools/        ←   params, I/O, reliability QC, figures, mpl QC viewer
-    ├── preprocess.py, preprocess_methods.py, validate_preprocessing.py
-    │                            ←   preprocessing primitives + method comparisons
+    ├── g5ht_preproc/            ←   two-stage preprocessing package (extract → signal), QC report,
+    │                                annotate CLI, Preprocess Studio web app (g5ht_preproc/app)
+    ├── g5ht_dimred/             ←   validated dimensionality reduction (PCA/ICA/parcels/DMD/complex PCA),
+    │                                spatiotemporal dynamics, cross-dataset comparison (run_dimred.py)
+    ├── archive/dimred_v0/       ←   archived decompose.py / cluster*.py / coherence clustering
+    ├── tests/                   ←   synthetic-data tests for g5ht_preproc and g5ht_dimred
+    ├── legacy/                  ←   superseded preprocess.py / preprocess_steps / validate_preprocessing.py
+    ├── preprocess_methods.py, preprocess_tools/
+    │                            ←   older primitives kept for notebooks
     ├── run_behavior_analysis.py / .ipynb ← behavior ↔ 5-HT analysis driver
     ├── behavior/                ←   analysis library used by run_behavior_analysis
     ├── nir/                     ←   behavior loading (aggregate.py) + Dash QC app (nir/qc)
@@ -82,17 +89,18 @@ one at a time:
 ```bash
 cd ~/code/g5ht/g5ht-pipeline          && uv sync --frozen   # numpy 2.x, itk-elastix, torch, zarr 3, nd2reader
 cd ~/code/g5ht/g5ht-analysis          && uv sync --frozen   # + dash/plotly for the QC app
-cd ~/code/g5ht/wholistic_registration && uv sync --frozen   # torch + cupy-cuda12x (needs an NVIDIA GPU), zarr 2
+cd ~/code/g5ht/wholistic_registration && uv sync --frozen   # cupy-cuda12x[ctk] (GPU; CUDA libs as wheels), zarr 2
 ```
 
 * Run things with `uv run --no-sync python ...` from inside the project directory, as the
   Slurm scripts do. `--no-sync` skips re-resolving the environment on every array task.
-* Check that the WHOLISTIC GPU stack works from an interactive GPU job:
+* Check that the WHOLISTIC GPU stack works from an interactive GPU job
+  (`srun -p ou_bcs_normal --gpus=1 --time=0:15:00 --pty bash`, then `cd wholistic_registration`):
   ```bash
   nvidia-smi
-  uv run python -c "import torch; print(torch.cuda.is_available())"
-  uv run python -c "import cupy; cupy.zeros(3).sum(); print('cupy OK')"
+  uv run --no-sync python -c "from wholistic_registration.utils import CUPY_AVAILABLE; print('GPU:', CUPY_AVAILABLE)"
   ```
+  WHOLISTIC refuses to run without a GPU (see `wholistic_registration/docs/gpu_setup.md`).
 * `g5ht_common` needs no installation. Entry points put the repo root on `sys.path`, and
   `g5ht-pipeline/utils.py` and `g5ht-analysis/utils.py` re-export its helpers. Any notebook
   that does `import utils` therefore gets `utils.parse_datasets`, `utils.DATASETS_TXT` and so on.
@@ -169,8 +177,20 @@ uv run --no-sync python parbatch/launch.py --stage 1 --steps 6 7 --force    # re
 
 # Stage 2: steps 8–11   (# STAGE2)
 #   8 orient  9 warp (straighten)  10 select fixed frame  11 elastix register
+#   step 11 uses each dataset's benchmarked elastix preset ('auto', the default; 'baseline' without a benchmark)
 uv run --no-sync python parbatch/launch.py --stage 2 --time 20:00:00
+#   faster: steps 8-10 per dataset, then step 11 as a Slurm array over chunks of 50 volumes
+uv run --no-sync python parbatch/launch.py --stage 2 --steps 8 9 10 --time 6:00:00
+uv run --no-sync python parbatch/launch_register.py
 ```
+
+Registration (elastix here, WHOLISTIC fine-tuning of the elastix output in phase 2) has named,
+benchmarked presets and a per-dataset benchmark: see
+[`g5ht-pipeline/registration/README.md`](g5ht-pipeline/registration/README.md). Step 11 also writes
+`registered_elastix_masks/` (each frame's worm mask moved by the same transform).
+`launch.py --stage 2 --list-reg-presets` shows the presets and each dataset's selection.
+The voxel size is **0.36 × 0.36 × 1.08 µm** (x, y, z), defined once in `g5ht_common/imaging.py`.
+The ND2 metadata pixel size (0.7715 µm) is wrong; never use it.
 
 `pipeline.ipynb` runs the same steps interactively for one recording. Use it for debugging
 and for choosing parameters. The serial drivers `batch_pipeline_stage{1,2}.py` remain for
@@ -180,14 +200,21 @@ running without Slurm.
 
 ```bash
 cd ~/code/g5ht/wholistic_registration
-uv run --no-sync python parbatch/launch_wholistic.py                       # (# WHOLISTIC)
+uv run --no-sync python parbatch/launch_wholistic.py                       # (# WHOLISTIC), --preset auto: each dataset's benchmark selection;
+                                                                           # skips datasets where WHOLISTIC adds nothing beyond blur
 uv run --no-sync python parbatch/launch_wholistic.py --time 10:00:00 -- --overwrite
 uv run --no-sync python parbatch/launch_wholistic.py -- --limit 10 --smooth-penalty 0.2   # args after -- go to wholistic_g5ht.py
 ```
 
-Reads `<dataset>/registered_elastix/*.tif`, `masks/` and `fixed_*.tif`, and writes
-`<dataset>/registered_finetuned/`. To run one dataset directly:
-`uv run python wholistic_g5ht.py --dataset <dataset_dir> --gpu 0 [--limit 10]`.
+Reads `<dataset>/registered_elastix/*.tif`, `fixed_*.tif` and `fixed_mask_*.tif`, and writes
+`<dataset>/registered_finetuned/`. Needs a GPU (run `uv sync` in `wholistic_registration/` once).
+To run one dataset directly, inside a GPU job:
+`uv run --no-sync python wholistic_g5ht.py --dataset <dataset_dir> --gpu 0 [--limit 10]`.
+WHOLISTIC only refines the elastix output. Presets (`recommended`, `warped-mask`, `legacy`, `auto`)
+are described in
+[`wholistic_registration/README.md`](wholistic_registration/README.md#using-wholistic-in-the-g5ht-pipeline).
+If the benchmark verdict for a dataset is "no WHOLISTIC" (its lncc gain is only resampling blur),
+use `--reg-type registered_elastix` downstream instead of `registered_finetuned`.
 
 ### Phase 3: Zarr export, NIR and sync, validation (`g5ht-pipeline`)
 
@@ -204,7 +231,13 @@ uv run --no-sync python parbatch/launch_validation.py                      # (# 
   `nir_v2.ipynb` is the interactive version.
 * Validation writes `validation/summary.csv` plus one figure per step (shear, channel, bleach,
   MIP, segmentation, spline, orient, warp, fixed, registration, fine-tuned). Review it before
-  preprocessing.
+  preprocessing. Registration (steps 11/12) is scored on **every** volume in one parallel
+  pass, which also writes full-length movies (no frame skipping) to
+  `validation/registration/` (`registered_elastix.mp4`, `registered_elastix_overlay.mp4`,
+  `11_fixed_vs_registered.mp4`) and `validation/finetuned/` (`registered_finetuned.mp4`,
+  `registered_finetuned_overlay.mp4`, `12_elastix_vs_finetuned.mp4`). It also writes
+  per-volume NCC in `validation/registration/registration_per_frame.csv` and montages of the
+  lowest-NCC volumes in `*_worst_frames.png`.
 * Zarr metadata (baseline/encounter frames, bad frames) is added in `pipeline.ipynb` §12 and
   `add_zarr_metadata.ipynb`.
 
@@ -212,29 +245,35 @@ uv run --no-sync python parbatch/launch_validation.py                      # (# 
 
 ```bash
 cd ~/code/g5ht/g5ht-analysis
-uv run --no-sync python batch/launch_preprocess_slurm.py                    # (# PREPROCESS)
-uv run --no-sync python batch/launch_preprocess_slurm.py --reg-type registered_finetuned --no-figures
-uv run --no-sync python run_preprocess.py /path/to/recording.nd2            # one dataset, locally
+uv run --no-sync python batch/launch_preprocess_slurm.py                    # (# PREPROCESS): extract + signal
+uv run --no-sync python batch/launch_preprocess_slurm.py --nd2 /path/worm.nd2   # one dataset
+python -m g5ht_preproc.annotate /path/worm.nd2 --encounter 134             # manual step (or use the Studio)
+uv run --no-sync python batch/launch_preprocess_slurm.py --stages signal    # re-run stage B only (minutes)
 ```
 
-Launcher flags it doesn't recognise are forwarded to `run_preprocess.py`. The pipeline is
-`preprocess_steps`:
-
-`step0` config → `step1` load zarr → `step2` registration-reliability QC → `step3` mask →
-`step4` ratio, dR/R0, filtering → `step5` save.
-
-Outputs go to `<dataset>/preprocess/` (`preprocessed.zarr`, `qc/summary.json`,
-`qc/qc_report.txt`, figures).
+`g5ht_preproc` runs in two stages. **extract** is heavy: it subtracts background, computes the
+RFP references and ZNCC, builds a generous tissue mask and caches binned channels in
+`preprocess/extract.zarr`. **signal** is light: frame QC, the RFP noise model, per-sample
+misregistration flags, motion correction, pre-encounter and percentile baselines, gap handling
+and zero-phase filtering, the artifact-only voxel mask, and the QC report. Outputs go to
+`<dataset>/preprocess/`: `preprocessed.zarr` (schema v2), `qc/report.html`, `qc/summary.json`
+and `qc/qc_report.txt`. Load them with `g5ht_preproc.load_preprocessed(nd2)`. The canonical
+encounter label is `<dataset>/qc/encounter.json`. Use the Preprocess Studio
+(`python -m g5ht_preproc.app`, on a compute node) to inspect, annotate, tune and re-run. See
+[`g5ht-analysis/README.md`](g5ht-analysis/README.md) for the full reference.
 
 ### Phase 5: analysis and registration QC (`g5ht-analysis`)
 
 * `run_behavior_analysis.py` / `.ipynb`: behavior ↔ extracellular 5-HT analysis. Every
   `behavior.analysis.Config` field is also a CLI flag:
   `uv run --no-sync python run_behavior_analysis.py <nd2> --skip-pixel --n-jobs 8`
-* `preprocess_qc_dash.ipynb`, `preprocess_qc_walkthrough.ipynb`, `data_viewer.ipynb`, and
-  `python -m nir.qc ...` (Dash app; works over SSH port-forwarding): check registration and
-  fine-tuning quality.
-* `validate_preprocessing.py`, `cluster*.py`, `decompose.py`, and the dated
+* `python -m g5ht_preproc.app` (Preprocess Studio), `preprocess_qc_dash.ipynb`, `data_viewer.ipynb`, and
+  `python -m nir.qc ...` (Dash apps; work over SSH port-forwarding): check registration,
+  fine-tuning and preprocessing quality.
+* `run_dimred.py` / `batch/launch_dimred_slurm.py` / `notebooks/dimred.ipynb` (`g5ht_dimred`): validated
+  dimensionality reduction (SVCA rank, union-of-epochs PCA, ICA, parcels, DMD, complex-PCA
+  propagation) → `<dataset>/dimred/<run>/report.html` + `features.csv` for behavior models.
+* `legacy/validate_preprocessing.py` and the dated
   `analysis_*/preprocess_*` notebooks: method comparisons and exploratory analyses.
 
 ---
@@ -269,9 +308,11 @@ Plan for **about 200 GB of scratch space per recording** while it is being proce
 | `g5ht_common/paths.py` | `NOISE_TIF` | camera noise reference used for denoising |
 | `segment_torch.py` | `CHECKPOINT` | DeepLabV3+ MIP segmentation weights (`segment/*.pth`) |
 | `nir/params.py` (`Params`) | `segmentation_weights`, frame rates, spline/posture settings | NIR pipeline configuration; `g5ht-analysis/nir/params.py` mirrors it |
-| `wholistic_g5ht.py` | `--registered-subdir registered_elastix`, `--ref-channel 1` (RFP), `--sensor-channel 0` (GFP), `--iter 10`, `--smooth-penalty 0.08` | fine-tuning settings |
-| `run_preprocess.py` | `--reg-type registered_finetuned` | which registered Zarr to preprocess |
-| `preprocess_tools/params.py` | `PreprocConfig`, `ReliabilityConfig` | crop, smoothing/binning, reliability thresholds |
+| `g5ht_common/imaging.py` | `VOXEL_SIZE_XYZ_UM = (0.36, 0.36, 1.08)`, `Z_RATIO = 3.0` | voxel size used by all registration code |
+| `reg.py` / `launch.py --reg-preset` / `$G5HT_REG_PRESET` | `auto` (default: the benchmark selection, else `baseline`), `baseline` (physical voxel size), `baseline_unit` (legacy unit spacing), a preset (`_iso`/`_mask` flavors), `p1>p2` chain, or `auto` | elastix parameters (`registration/elastix_presets.py`) |
+| `wholistic_g5ht.py` | `--preset auto` (default: the benchmark selection for the elastix output it was benchmarked on), else `recommended` (smooth penalty 0.2, z ratio 3.0, fixed-frame mask, fold repair 40; the worm001 benchmark winner), `--ref-channel 1` (RFP), `--sensor-channel 0` (GFP) | fine-tuning settings |
+| `run_preprocess.py` | `--reg-type`, `--stages`, `--set k=v` | which registered Zarr / stages / parameter overrides |
+| `g5ht_preproc/params.py` | `PreprocParams` (+ per-dataset `<dataset>/preprocess/params.json`) | background, binning, frame/voxel QC, correction, baselines, filtering |
 | `behavior/analysis.py` | `Config` | analysis windows, lags, shuffles, detrending |
 
 **Slurm defaults** (all partitions default to `ou_bcs_normal`):
@@ -284,9 +325,12 @@ Plan for **about 200 GB of scratch space per recording** while it is being proce
 | `launch_zarr.py` | 0:30:00 | 4 | 10G | none (`ou_bcs_normal,mit_normal`) |
 | `launch_nir.py` | 3:00:00 | 16 | 64G | h100:1 |
 | `launch_validation.py` | 1:00:00 | 8 | 10G | none |
-| `launch_preprocess_slurm.py` | 1:00:00 | 8 | 256G | none |
+| `launch_register.py` | 4:00:00 | 16 | 32G | none (4 volumes x 4 threads per task, 50 volumes per task) |
+| `launch_preprocess_slurm.py` | 2:00:00 (signal only 1:00:00) | 8 | 64G (signal only 24G) | none (`ou_bcs_normal,mit_normal`) |
+| `launch_dimred_slurm.py` | 2:00:00 | 8 | 48G | none (`ou_bcs_normal,mit_normal`) |
 
-**Environment variables.** `G5HT_DATASETS` overrides the registry path. `PIPELINE_DIR`,
+**Environment variables.** `G5HT_DATASETS` overrides the registry path. `G5HT_REG_PRESET` sets
+the stage 2 elastix preset (`launch.py --reg-preset` exports it). `PIPELINE_DIR`,
 `WHOLISTIC_DIR` and `REPO_DIR` are exported to the Slurm scripts by the launchers. When a
 script is submitted by hand they default to the directory `sbatch` was run from.
 

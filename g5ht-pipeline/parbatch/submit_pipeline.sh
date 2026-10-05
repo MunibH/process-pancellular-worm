@@ -69,6 +69,7 @@ echo "manifest    = $MANIFEST"
 echo "cpus/task   = ${SLURM_CPUS_PER_TASK:-NA}"
 echo "gpu(s)      = ${CUDA_VISIBLE_DEVICES:-none}"
 echo "force       = $FORCE   steps = ${STEPS:-all}"
+echo "reg preset  = ${G5HT_REG_PRESET:-auto}"
 echo "time        = $(date)"
 echo "-------------------------------------------------------------------------------"
 

@@ -1,25 +1,11 @@
 {
 	"folders": [
 		{
-			"name": "g5ht (repo root)",
 			"path": "."
 		},
 		{
-			"path": "g5ht-pipeline"
-		},
-		{
-			"path": "wholistic_registration"
-		},
-		{
-			"path": "g5ht-analysis"
-		},
-		{
-			"name": "DATA",
-			"path": "/orcd/data/flavell/001/g5ht/DATA/"
+			"path": "../../../../orcd/data/flavell/001/g5ht/DATA"
 		}
 	],
-	"settings": {
-		// Notebooks import sibling modules (e.g. `import utils`), so run them from their own folder.
-		"jupyter.notebookFileRoot": "${fileDirname}"
-	}
+	"settings": {}
 }

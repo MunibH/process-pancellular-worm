@@ -31,27 +31,64 @@ more details on aggregation of patch-wise motion fields into a global motion fie
   * the resulting global motion field represents the best estimate of motion for each voxel,
   * this global motion field is then used to warp the moving volume, ensuring alignment with the fixed reference.
 
-Example
+Voxel size and z ratio
+----------------------
+g5ht voxels are 0.36 x 0.36 x 1.08 um (x, y, z; ``g5ht_common/imaging.py``), so WHOLISTIC's
+``zRatio`` (= dz/dx) is 1.08 / 0.36 = 3.0. Do not derive it from the ND2 metadata pixel size
+(0.7715 um), which is wrong for these recordings.
+
+Presets
 -------
-    uv run python wholistic_g5ht.py \
-        --dataset /orcd/data/flavell/001/g5ht/DATA/20251028/date-20251028_time-1500_strain-ISg5HT_condition-starvedpatch_worm001
+``--preset`` sets the tunable options; any explicit flag overrides the preset value.
 
-Process only the first 10 volumes on GPU 0::
+    recommended  benchmarked settings: smooth penalty 0.2, z ratio 3.0, the fixed-frame
+                 worm mask for the moving volume (``--moving-mask fixed``) and fold repair
+                 (``--fold-repair 40``) so the deformation never folds (det J <= 0)
+    warped-mask  ``recommended`` but with the moving worm mask carried through elastix's own
+                 transform (``--moving-mask warped``: ``registered_elastix_masks/<i>.tif``, written by
+                 ``reg.py``); falls back to the fixed mask where that file is missing
+    legacy       the original production settings (``--moving-mask own``, no fold repair);
+                 folds on ~2% of worm voxels
+    auto         (default) the dataset's benchmark selection
+                 (``<repo>/registration_evaluation_outputs/<dataset>/selected_wholistic.json``),
+                 falling back to ``recommended`` if the dataset was never benchmarked (or with a
+                 different voxel size). If the benchmark found that no WHOLISTIC variant improves on
+                 elastix beyond what blur alone gives (``best_preset: "none"``), nothing is written
+                 and the run exits 0: use ``registered_elastix`` downstream.
+                 The selection is only valid for the elastix output it was benchmarked on, so the
+                 run stops with an error (exit 2) if that is not the benchmark's elastix selection
+                 (``selected_preset.json``; re-run the benchmark) or not the preset ``reg.py``
+                 recorded in the ``registered_elastix`` volumes (re-run ``reg.py`` with ``auto``).
+                 Volumes registered before ``reg.py`` recorded presets only get a warning.
 
-    uv run python wholistic_g5ht.py --dataset <DIR> --limit 10 --gpu 0
-    uv run python wholistic_g5ht.py --dataset /orcd/data/flavell/001/g5ht/DATA/20251028/date-20251028_time-1500_strain-ISg5HT_condition-starvedpatch_worm001 --limit 10 --gpu 0
-    uv run python wholistic_g5ht.py --dataset /orcd/data/flavell/001/g5ht/DATA/20260113/date-20260113_strain-ISg5HT-ADF-TeTx_condition-starvedpatch_worm005 --limit 10 --gpu 0
+WHOLISTIC is a refinement of the elastix output, never a replacement: it always reads
+``registered_elastix/`` (``--registered-subdir``) and is benchmarked against that input. It
+resamples with linear interpolation, which blurs; blur alone raises local NCC, so the benchmark
+compares every variant with a blurred copy of its elastix input before selecting it.
 
-# run in jupyter notebook:
+GPU
+---
+WHOLISTIC is only practical on a GPU (CuPy + CUDA). The run stops with an error if no GPU is
+usable, unless ``--allow-cpu`` is given (then it is ~10x slower). Set up the environment once with
+``uv sync`` in ``wholistic_registration/`` (see ``docs/gpu_setup.md``).
 
-    !python wholistic_g5ht.py --dataset /orcd/data/flavell/001/g5ht/DATA/20251028/date-20251028_time-1500_strain-ISg5HT_condition-starvedpatch_worm001 --limit 10 --gpu 0
-    # with smooth penalty set to 0.2
-    !python wholistic_g5ht.py --dataset /orcd/data/flavell/001/g5ht/DATA/20251028/date-20251028_time-1500_strain-ISg5HT_condition-starvedpatch_worm001 --gpu 0 --smooth-penalty 0.2
+Examples
+--------
+Run from ``wholistic_registration/`` inside a GPU job (``srun --gpus=1 ...``)::
+
+    uv run --no-sync python wholistic_g5ht.py --dataset <DATASET_DIR> --gpu 0
+    uv run --no-sync python wholistic_g5ht.py --dataset <DATASET_DIR> --gpu 0 --limit 10 --verbose
+    uv run --no-sync python wholistic_g5ht.py --dataset <DATASET_DIR> --gpu 0 --preset auto
+    uv run --no-sync python wholistic_g5ht.py --dataset <DATASET_DIR> --gpu 0 --smooth-penalty 0.2
+
+For whole datasets use the Slurm launcher ``parbatch/launch_wholistic.py``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -60,12 +97,192 @@ from typing import Optional
 import numpy as np
 import tifffile
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from g5ht_common.imaging import VOXEL_SIZE_XYZ_UM, Z_RATIO  # noqa: E402
+
 # The core algorithm primitives. ``wholistic_registration.utils`` transparently
 # falls back to NumPy when CuPy/CUDA is unavailable, so this runs on CPU too.
-from wholistic_registration.utils import calFlow3d_Wei_v1
+from wholistic_registration.utils import CUPY_AVAILABLE, calFlow3d_Wei_v1
 from wholistic_registration.utils import mask as mask_mod
 from wholistic_registration.utils import preprocess as prep
 from wholistic_registration.utils.registration import transform as ca_transform
+
+
+# ----------------------------------------------------------------------------
+# Presets (see module docstring). Keys are argparse destinations.
+# ----------------------------------------------------------------------------
+PRESETS = {
+    "legacy": {
+        "smooth_penalty": 0.08,
+        "z_ratio": Z_RATIO,
+        "layer": 2,
+        "iter": 10,
+        "patch_radius": 5,
+        "mov_range": 5.0,
+        "moving_mask": "own",
+        "fold_repair": 0,
+    },
+}
+# Benchmark winner on worm001 (wh:ncc_g6_be1:mfixed,sp0.2,fix40): beats a blurred copy of its elastix input
+# on lncc and template sharpness, and never folds (sp 0.08 + fix40 sits at the fold tolerance).
+PRESETS["recommended"] = {**PRESETS["legacy"], "smooth_penalty": 0.2, "moving_mask": "fixed", "fold_repair": 40}
+PRESETS["warped-mask"] = {**PRESETS["recommended"], "moving_mask": "warped"}
+
+# Option tokens of the registration benchmark (method ``wh:<source>:<opts>``, see
+# g5ht-pipeline/registration/wholistic_bridge.py) -> argparse destinations.
+_BENCH_KEYS = {
+    "sp": "smooth_penalty",
+    "zr": "z_ratio",
+    "L": "layer",
+    "it": "iter",
+    "r": "patch_radius",
+    "mr": "mov_range",
+    "fix": "fold_repair",
+}
+_FLOAT_KEYS = {"smooth_penalty", "z_ratio", "mov_range"}
+
+
+def options_from_bench(opts: str) -> dict:
+    """Translate a benchmark option string (e.g. ``"mfixed,fix40,sp0.2"``) into option values.
+
+    Tokens: ``sp<f>`` smooth penalty, ``zr<f>`` z ratio, ``L<n>`` pyramid layers, ``it<n>``
+    iterations, ``r<n>`` patch radius, ``mr<f>`` max motion update, ``fix<n>`` fold-repair rounds,
+    ``mown`` / ``mfixed`` / ``mwarp`` moving mask. Unspecified options take the ``legacy`` preset values (an
+    empty string = legacy production settings).
+
+    Returns:
+        dict: argparse destination -> value.
+    """
+    out = dict(PRESETS["legacy"])
+    for tok in filter(None, (opts or "").split(",")):
+        m = re.fullmatch(r"(sp|zr|L|it|r|mr|fix)([\d.]+)|m(own|fixed|warp)", tok)
+        if not m:
+            raise ValueError(f"bad WHOLISTIC option {tok!r}")
+        if m.group(3):
+            out["moving_mask"] = {"warp": "warped"}.get(m.group(3), m.group(3))
+        else:
+            key = _BENCH_KEYS[m.group(1)]
+            out[key] = float(m.group(2)) if key in _FLOAT_KEYS else int(m.group(2))
+    return out
+
+
+class StaleBenchmark(RuntimeError):
+    """The benchmark's WHOLISTIC selection does not apply to this dataset's elastix output."""
+
+
+def _split_bench_method(method: str) -> tuple[str, str]:
+    """``wh:<source>:<opts>`` -> ``(source, opts)``; ``source`` may be a chain ``fb:p1>p2>...``.
+
+    Same rule as ``registration.adaptive.split_method`` in g5ht-pipeline.
+    """
+    rest = method.split(":", 1)[1]
+    prefix = ""
+    if rest.startswith("fb:"):
+        prefix, rest = "fb:", rest[3:]
+    source, _, opts = rest.partition(":")
+    return prefix + source, opts
+
+
+def _reg_preset(method: str) -> str:
+    """The ``reg.py`` preset string of a benchmark elastix method (``fb:p1>p2`` -> ``p1>p2``)."""
+    return method[3:] if method.startswith("fb:") else method
+
+
+def _auto_preset(dataset: Path) -> tuple[Optional[dict], str, Optional[str]]:
+    """Options from the dataset's benchmark selection, or ``recommended`` (with the reason).
+
+    Returns ``(values, reason, elastix_preset)``: ``values`` is None when the benchmark selected
+    ``"none"`` (WHOLISTIC does not improve on elastix beyond blur), meaning: do not run WHOLISTIC.
+    ``elastix_preset`` is the ``reg.py`` preset the selection was benchmarked on (None when falling
+    back to ``recommended``).
+
+    Raises:
+        StaleBenchmark: the WHOLISTIC selection was benchmarked on a different elastix method than
+            the benchmark's elastix selection (``selected_preset.json``).
+    """
+    out = REPO_ROOT / "registration_evaluation_outputs" / dataset.name
+    sel = out / "selected_wholistic.json"
+    fallback = PRESETS["recommended"]
+    if not sel.is_file():
+        return fallback, f"no benchmark selection ({sel}); using 'recommended'", None
+    d = json.loads(sel.read_text())
+    vox = d.get("voxel_size_xyz_um")
+    if vox is None or not np.allclose(vox, VOXEL_SIZE_XYZ_UM, rtol=1e-3):
+        return fallback, (f"WARNING: {sel} was benchmarked with voxel size {vox} um, not "
+                          f"{VOXEL_SIZE_XYZ_UM}; ignoring it and using 'recommended'"), None
+    el_sel = out / "selected_preset.json"
+    elastix = json.loads(el_sel.read_text())["best_preset"] if el_sel.is_file() else None
+    if d.get("refines") is None or d["refines"] != elastix:
+        raise StaleBenchmark(
+            f"{sel} was benchmarked on elastix output {d.get('refines')!r}, but the benchmark's elastix "
+            f"selection ({el_sel}) is {elastix!r}, which is what reg.py 'auto' runs. Re-run "
+            "g5ht-pipeline/registration/launch_benchmark.py for this dataset, or pass an explicit --preset.")
+    best = d["best_preset"]
+    if best == "none":
+        return None, f"benchmark verdict ({sel}): {d.get('reason', 'no WHOLISTIC variant improves on elastix')}", None
+    ranking = {r["method"]: r for r in d.get("ranking", [])}
+    if best in ranking and not ranking[best].get("eligible", True):
+        return fallback, f"WARNING: no eligible WHOLISTIC variant in {sel}; using 'recommended'", None
+    source, opts = _split_bench_method(best)
+    return (options_from_bench(opts), f"benchmark selection {best!r} (benchmarked on elastix output {source!r})",
+            _reg_preset(source))
+
+
+def _check_elastix_preset(volumes: list[Path], expected: str) -> None:
+    """Check that ``reg.py`` registered ``volumes`` with ``expected`` (the preset in each TIFF).
+
+    Raises:
+        StaleBenchmark: some volumes were registered with another preset.
+    """
+    found: dict = {}
+    for v in volumes:
+        with tifffile.TiffFile(str(v)) as t:
+            info = (t.imagej_metadata or {}).get("Info")
+        try:
+            preset = json.loads(info).get("g5ht_reg_preset") if info else None
+        except ValueError:
+            preset = None
+        found.setdefault(preset, []).append(v.name)
+    wrong = {p: n for p, n in found.items() if p is not None and p != expected}
+    if wrong:
+        raise StaleBenchmark(
+            f"the benchmarked WHOLISTIC settings refine elastix preset {expected!r}, but "
+            + "; ".join(f"{len(n)} volume(s) (e.g. {n[0]}) were registered with {p!r}" for p, n in wrong.items())
+            + ". Re-run reg.py with 'auto' (parbatch/launch_register.py --force), or pass an explicit --preset.")
+    if None in found:
+        print(f"[WARN] {len(found[None])} of {len(volumes)} registered_elastix volume(s) do not record their "
+              f"elastix preset (registered before reg.py recorded it), so they cannot be checked against the "
+              f"benchmarked {expected!r}.", flush=True)
+    else:
+        print(f"[INFO] all {len(volumes)} input volume(s) were registered with the benchmarked elastix preset "
+              f"{expected!r}", flush=True)
+
+
+def _resolve_preset(args: argparse.Namespace) -> bool:
+    """Fill every tunable option left unset on the command line from ``--preset`` (in place).
+
+    Returns False if ``--preset auto`` resolved to "do not run WHOLISTIC".
+    """
+    args.auto_elastix = None
+    if args.preset == "auto":
+        values, why, args.auto_elastix = _auto_preset(Path(args.dataset))
+        if values is None:
+            print(f"[SKIP] {why}. Nothing written; use registered_elastix downstream.", flush=True)
+            return False
+    else:
+        values, why = PRESETS[args.preset], f"preset {args.preset!r}"
+    for key, val in values.items():
+        if getattr(args, key) is None:
+            setattr(args, key, val)
+    print(f"[INFO] {why}: " + ", ".join(f"{k}={getattr(args, k)}" for k in values), flush=True)
+    return True
+
+
+def _xp(a):
+    """``cupy`` if ``a`` is a CuPy array, else ``numpy``."""
+    return sys.modules["cupy"].get_array_module(a) if "cupy" in sys.modules else np
 
 
 # ----------------------------------------------------------------------------
@@ -85,6 +302,14 @@ def _read_mask_2d(path: Path) -> np.ndarray:
     m = np.squeeze(m)
     if m.ndim != 2:
         raise ValueError(f"Expected a 2D (Y,X) mask in {path}, got shape {m.shape}")
+    return m.astype(bool)
+
+
+def _read_mask_3d(path: Path) -> np.ndarray:
+    """Read a (Z, Y, X) boolean mask (e.g. ``registered_elastix_masks/<i>.tif``)."""
+    m = np.squeeze(tifffile.imread(str(path)))
+    if m.ndim != 3:
+        raise ValueError(f"Expected a 3D (Z,Y,X) mask in {path}, got shape {m.shape}")
     return m.astype(bool)
 
 
@@ -139,7 +364,8 @@ def _exclusion_mask_xyz(
     optionally, bright intensity outliers inside the worm.
 
     Args:
-        worm_mask_yx: (Y, X) boolean worm mask (1 = worm) or None.
+        worm_mask_yx: (Y, X) boolean worm mask (1 = worm, broadcast through z), a (Z, Y, X)
+            mask (e.g. the moving mask warped by elastix), or None.
         nz: number of Z slices to broadcast across.
         dat_xyz: (X, Y, Z) image used for optional intensity-outlier masking.
         thres_factor: z-score threshold for the intensity-outlier mask.
@@ -149,7 +375,10 @@ def _exclusion_mask_xyz(
     Returns:
         (X, Y, Z) boolean array; True = excluded from registration.
     """
-    if worm_mask_yx is not None:
+    if worm_mask_yx is not None and np.ndim(worm_mask_yx) == 3:
+        # (Z, Y, X) -> (X, Y, Z)
+        exclusion = ~np.ascontiguousarray(np.asarray(worm_mask_yx, bool).transpose(2, 1, 0))
+    elif worm_mask_yx is not None:
         # (Y, X) -> (X, Y) -> (X, Y, Z)
         worm_xy = np.ascontiguousarray(worm_mask_yx.T)
         worm_xyz = np.repeat(worm_xy[:, :, np.newaxis], nz, axis=2)
@@ -252,6 +481,7 @@ def _register_volume(
     mask_size_range: list[int],
     mask_outliers: bool,
     verbose: bool,
+    fold_repair: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Register a single (Z, C, Y, X) volume to the reference.
 
@@ -291,6 +521,13 @@ def _register_volume(
     motion, _err, _coords, _log = calFlow3d_Wei_v1.getMotion(
         dat_mov, reference.dat_ref, option, verbose=False
     )
+    if fold_repair:
+        # Remove folding (det J <= 0) by locally smoothing the motion field (see repair_folds).
+        # Runs on the GPU when CuPy is available (getMotion returns a NumPy field).
+        disp, info = repair_folds(motion.transpose(2, 1, 0, 3), max_iter=fold_repair)
+        motion = _xp(disp).ascontiguousarray(disp.transpose(2, 1, 0, 3))
+        if verbose:
+            print(f"    fold repair: {info}", flush=True)
 
     corrected_mem = calFlow3d_Wei_v1.correctMotion(dat_mem, motion)  # (X, Y, Z)
     corrected_ca = calFlow3d_Wei_v1.correctMotion(dat_ca, motion)
@@ -370,20 +607,40 @@ def run(args: argparse.Namespace) -> int:
     dataset = Path(args.dataset)
     registered_dir = dataset / args.registered_subdir
     masks_dir = dataset / args.masks_subdir
-    
+
     fixed_path, fixed_mask_path = find_fixed_paths(dataset)
-    
+
     output_dir = dataset / args.output_subdir
+
+    if not CUPY_AVAILABLE and not args.allow_cpu:
+        print(
+            "[ERROR] no usable GPU: CuPy is not installed or cannot reach a CUDA device. "
+            "Run inside a GPU job after `uv sync` (see docs/gpu_setup.md), or pass --allow-cpu "
+            "to run (~10x slower) on the CPU.",
+            file=sys.stderr,
+        )
+        return 3
+    print(f"[INFO] backend: {'GPU (CuPy)' if CUPY_AVAILABLE else 'CPU (NumPy) -- slow'}", flush=True)
+    try:
+        if not _resolve_preset(args):
+            return 0
+    except StaleBenchmark as exc:
+        print(f"[ERROR] --preset auto: {exc}", file=sys.stderr)
+        return 2
+    warped_masks_dir = dataset / (args.warped_masks_subdir or f"{args.registered_subdir}_masks")
+    if args.moving_mask == "warped" and not warped_masks_dir.is_dir():
+        print(f"[WARN] --moving-mask warped: {warped_masks_dir} does not exist (re-run reg.py, which "
+              "writes it); using the fixed mask instead.", flush=True)
 
     if not registered_dir.is_dir():
         print(f"[ERROR] registered directory not found: {registered_dir}", file=sys.stderr)
         return 2
-    if not fixed_path.is_file():
-        print(f"[ERROR] fixed reference not found: {fixed_path}", file=sys.stderr)
+    if fixed_path is None:
+        print(f"[ERROR] no fixed_NNNN.tif reference in {dataset}", file=sys.stderr)
         return 2
 
     use_mask = not args.no_mask
-    if use_mask and not fixed_mask_path.is_file():
+    if use_mask and fixed_mask_path is None:
         print(
             f"[WARN] fixed mask not found ({fixed_mask_path}); "
             "reference registration will not be restricted to the worm.",
@@ -411,6 +668,12 @@ def run(args: argparse.Namespace) -> int:
     if args.limit is not None:
         volumes = volumes[: args.limit]
     print(f"[INFO] {len(volumes)} volume(s) to process", flush=True)
+    if args.auto_elastix is not None:
+        try:
+            _check_elastix_preset(volumes, args.auto_elastix)
+        except StaleBenchmark as exc:
+            print(f"[ERROR] --preset auto: {exc}", file=sys.stderr)
+            return 2
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -439,9 +702,7 @@ def run(args: argparse.Namespace) -> int:
     }
 
     fixed_vol = _read_volume(fixed_path)
-    fixed_mask = (
-        _read_mask_2d(fixed_mask_path) if (use_mask and fixed_mask_path.is_file()) else None
-    )
+    fixed_mask = _read_mask_2d(fixed_mask_path) if (use_mask and fixed_mask_path) else None
 
     mask_size_range = [args.mask_min_size, args.mask_max_size]
     reference = _build_reference(
@@ -501,7 +762,22 @@ def run(args: argparse.Namespace) -> int:
             local_reference = reference
 
         worm_mask = None
-        if use_mask:
+        if use_mask and args.moving_mask == "warped":
+            # The moving mask carried through elastix's own transform (Z, Y, X), written by reg.py.
+            wpath = warped_masks_dir / vol_path.name
+            if wpath.is_file():
+                worm_mask = _read_mask_3d(wpath)
+                if worm_mask.shape != moving_zyx:
+                    print(f"[WARN] {wpath} shape {worm_mask.shape} != {moving_zyx}; using the fixed mask", flush=True)
+                    worm_mask = None
+            elif warped_masks_dir.is_dir():
+                print(f"[WARN] no {wpath}; using the fixed mask", flush=True)
+            if worm_mask is None:
+                worm_mask = fixed_mask
+        elif use_mask and args.moving_mask == "fixed":
+            # The moving volume is already in the fixed frame (elastix), so the fixed mask applies.
+            worm_mask = fixed_mask
+        elif use_mask:
             mask_path = masks_dir / vol_path.name
             if mask_path.is_file():
                 worm_mask = _read_mask_2d(mask_path)
@@ -526,6 +802,7 @@ def run(args: argparse.Namespace) -> int:
             mask_size_range=mask_size_range,
             mask_outliers=args.mask_outliers,
             verbose=args.verbose,
+            fold_repair=args.fold_repair,
         )
 
         out_vol = _to_output_volume(
@@ -606,18 +883,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mask-min-size", type=int, default=5, help="Min outlier component size.")
     p.add_argument("--mask-max-size", type=int, default=4000, help="Max outlier component size.")
 
-    # Pyramid / optical-flow parameters
-    p.add_argument("--layer", type=int, default=2, help="Number of pyramid layers.")
-    p.add_argument("-r", "--patch-radius", type=int, default=5, help="Patch radius (control pts).")
-    p.add_argument("--iter", type=int, default=10, help="Max iterations per pyramid layer.")
-    p.add_argument("--smooth-penalty", type=float, default=0.08, help="Smoothness penalty weight.")
+    # Preset + pyramid / optical-flow parameters. Options with default None take the --preset value.
+    p.add_argument(
+        "--preset",
+        choices=list(PRESETS) + ["auto"],
+        default="auto",
+        help="Option preset (see module docstring); explicit flags below override it.",
+    )
+    p.add_argument("--layer", type=int, default=None, help="Number of pyramid layers [preset: 2].")
+    p.add_argument(
+        "-r", "--patch-radius", type=int, default=None, help="Patch radius (control pts) [preset: 5]."
+    )
+    p.add_argument("--iter", type=int, default=None, help="Max iterations per layer [preset: 10].")
+    p.add_argument(
+        "--smooth-penalty", type=float, default=None, help="Smoothness penalty weight [preset: 0.08]."
+    )
     p.add_argument("--tolerance", type=float, default=1e-3, help="Convergence tolerance.")
-    p.add_argument("--mov-range", type=float, default=5.0, help="Max per-iteration motion update.")
+    p.add_argument(
+        "--mov-range", type=float, default=None, help="Max per-iteration motion update [preset: 5]."
+    )
     p.add_argument(
         "--z-ratio",
         type=float,
-        default=1.08 / 0.36,  # z spacing / xy spacing for the g5ht data; scales anisotropic z motion smoothness. dz=1.08 um per step, dx=dy=0.36um; zRatio = dz/dx
-        help="z spacing / xy spacing; scales anisotropic z motion smoothness.",
+        default=None,
+        help=f"z / xy voxel size (dz/dx). g5ht voxels are {VOXEL_SIZE_XYZ_UM} um (x, y, z), so "
+        f"the correct value is {Z_RATIO:g} [preset: {Z_RATIO:g}].",
     )
 
     # Work selection
@@ -627,8 +917,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None, help="Process at most this many volumes.")
 
     p.add_argument("--gpu", type=int, default=None, help="CUDA device id to use (if CuPy present).")
+    p.add_argument(
+        "--allow-cpu",
+        action="store_true",
+        help="Run on the CPU (NumPy) if no GPU is usable instead of exiting with an error.",
+    )
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing outputs.")
     p.add_argument("--verbose", action="store_true", help="Print per-volume error reduction.")
+    p.add_argument(
+        "--moving-mask",
+        choices=["own", "fixed", "warped"],
+        default=None,
+        help="Moving-volume mask: 'own' = masks/<i>.tif (warped, pre-elastix frame; legacy), "
+        "'fixed' = the fixed mask (correct frame for elastix-registered input) or 'warped' = "
+        "the moving mask carried through elastix's transform (<registered-subdir>_masks/<i>.tif, "
+        "written by reg.py) [preset: fixed; warped-mask: warped; legacy: own].",
+    )
+    p.add_argument(
+        "--warped-masks-subdir",
+        default=None,
+        help="Sub-dir of the elastix-warped (Z,Y,X) masks for --moving-mask warped "
+        "[default: <registered-subdir>_masks].",
+    )
+    p.add_argument(
+        "--fold-repair",
+        type=int,
+        default=None,
+        help="Max rounds of local motion-field smoothing where det(J) <= 0.05 (0 = off). "
+        "40 removes folding while keeping most alignment [preset: 40; legacy: 0].",
+    )
     return p
 
 
@@ -643,6 +960,71 @@ def main(argv: Optional[list[str]] = None) -> int:
     """
     args = build_parser().parse_args(argv)
     return run(args)
+
+
+
+# ----------------------------------------------------------------------------
+# Deformation regularity (fold detection / repair)
+# ----------------------------------------------------------------------------
+def jacobian_det(disp_zyx3):
+    """det(I + grad u) of a (Z, Y, X, 3) voxel displacement field with components (ux, uy, uz).
+
+    Values <= 0 mean the mapping folds (is not invertible) at that voxel. The sign does not depend
+    on the voxel size, so voxel units are fine. Works on NumPy and CuPy arrays (result on the same
+    device).
+    """
+    xp = _xp(disp_zyx3)
+    g = [xp.gradient(disp_zyx3[..., k], axis=(2, 1, 0)) for k in range(3)]  # g[k][j] = du_k/dx_j
+    a = [[g[k][j] + (1.0 if k == j else 0.0) for j in range(3)] for k in range(3)]
+    det = (
+        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+    )
+    return det.astype(xp.float32)
+
+
+def repair_folds(disp_zyx3: np.ndarray, max_iter: int = 20, thresh: float = 0.05, sigma: float = 1.5,
+                 margin: int = 2) -> tuple[np.ndarray, dict]:
+    """Remove folding from a (Z, Y, X, 3) displacement field by local smoothing.
+
+    Each round finds voxels with det(J) <= ``thresh``, dilates that set by ``margin`` voxels and
+    replaces the displacement there with its Gaussian-smoothed (``sigma`` voxels) version. Regions
+    without folding are untouched, so alignment elsewhere is preserved.
+
+    Runs on the GPU whenever CuPy is available (the GPU path uses ``cupyx.scipy.ndimage``), and
+    returns the same array type it was given: a NumPy field (as ``getMotion`` returns) is copied to
+    the GPU and back. On the CPU, 40 rounds on a g5ht volume take ~30-60 s instead of < 1 s.
+
+    Returns:
+        (repaired field, {"rounds", "fold_voxels_before", "fold_voxels_after"}).
+    """
+    if CUPY_AVAILABLE and _xp(disp_zyx3) is np:
+        import cupy as cp
+
+        d, info = repair_folds(cp.asarray(disp_zyx3), max_iter, thresh, sigma, margin)
+        return cp.asnumpy(d), info
+    xp = _xp(disp_zyx3)
+    if xp is np:
+        from scipy import ndimage as ndi
+    else:
+        from cupyx.scipy import ndimage as ndi
+
+    d = disp_zyx3.astype(xp.float32, copy=True)
+    before = int((jacobian_det(d) <= 0).sum())
+    rounds = 0
+    for rounds in range(1, max_iter + 1):
+        bad = jacobian_det(d) <= thresh
+        if not bool(bad.any()):
+            rounds -= 1
+            break
+        # cupyx only implements iterations > 1 with brute_force=True (scipy accepts it too).
+        region = ndi.binary_dilation(bad, iterations=margin, brute_force=True)
+        for k in range(3):
+            sm = ndi.gaussian_filter(d[..., k], sigma)
+            d[..., k][region] = sm[region]
+    return d, {"rounds": rounds, "fold_voxels_before": before,
+               "fold_voxels_after": int((jacobian_det(d) <= 0).sum())}
 
 
 if __name__ == "__main__":

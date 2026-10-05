@@ -20,6 +20,8 @@ dependencies = [
     "dask[array]>=2023.10",
     "h5py>=3.9",
     "scikit-image>=0.21",
+    # Lets g5ht-pipeline/registration/benchmark.py run WHOLISTIC (wh:) methods in this GPU venv.
+    "pandas>=2.0",
     # GPU acceleration is enabled by default. The prebuilt CuPy wheel targets
     # CUDA 12.x GPUs and the [ctk] extra bundles the CUDA toolkit headers/
     # libraries CuPy needs to JIT-compile kernels, so no system CUDA toolkit

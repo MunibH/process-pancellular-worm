@@ -40,3 +40,4 @@ SCRATCH/
 *.log
 *.html
 batch/logs/
+batch/scratch/

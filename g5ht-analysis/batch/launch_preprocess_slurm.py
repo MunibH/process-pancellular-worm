@@ -1,34 +1,25 @@
 #!/usr/bin/env python
-"""Launcher for Slurm array preprocessing jobs (preprocess_steps / run_preprocess.py).
+"""Submit g5ht_preproc runs (run_preprocess.py) as a Slurm array: one task per dataset.
 
-What it does:
-  1. Parses datasets.txt for the requested section, keeping only paths that exist.
-  2. Writes a timestamped manifest (one nd2 path per line) into batch/manifests/.
-  3. Submits batch/submit_preprocess.sh as a Slurm ARRAY job with one task per
-     dataset (--array=0-(N-1)), wiring everything up via --export.
+Run from a login node in g5ht-analysis/ (the login node only parses + submits):
 
-Run this from a Slurm login node at the g5ht-analysis directory:
-
-    cd ~/code/g5ht/g5ht-analysis
-
-    # preprocess everything under '# PREPROCESS' in datasets.txt
+    # every dataset under '# PREPROCESS' in datasets.txt (extract + signal)
     uv run --no-sync python batch/launch_preprocess_slurm.py
 
-    # a different section, throttled to 8 concurrent tasks
-    uv run --no-sync python batch/launch_preprocess_slurm.py --section RETRY --max-concurrent 8
+    # one dataset
+    uv run --no-sync python batch/launch_preprocess_slurm.py --nd2 /orcd/data/.../worm001.nd2
 
-    # forward extra run_preprocess.py args (anything after the launcher's own flags)
-    uv run --no-sync python batch/launch_preprocess_slurm.py --reg-type registered_finetuned --no-figures
+    # only re-run stage B (after labelling encounters / editing params.json): small + fast
+    uv run --no-sync python batch/launch_preprocess_slurm.py --stages signal
 
-    # preview: write the manifest and print the sbatch command, but don't submit
+    # forward run_preprocess.py options (anything the launcher doesn't know)
+    uv run --no-sync python batch/launch_preprocess_slurm.py --nd2 worm.nd2 --set correction=regress --save-params
+
+    # preview the manifest + sbatch command without submitting
     uv run --no-sync python batch/launch_preprocess_slurm.py --dry-run
 
-Default Slurm params (see submit_preprocess.sh for the #SBATCH defaults these override):
-    --partition: ou_bcs_normal (this pipeline is CPU-only, never requests a GPU)
-    --time: 1:00:00 per dataset
-    --cpus: 8
-    --mem: 256G (observed peak on a 1200-frame/39-z/200x500 dataset was ~40GB after the
-        step4 memory fixes; bump this for larger recordings)
+Resources default by stage: extract+signal 64G / 2:00:00, signal only 24G / 1:00:00
+(uint16 movie ~19 GB for 1200x39x200x500 + per-thread working sets). Override with --mem/--time.
 """
 import argparse
 import os
@@ -38,11 +29,10 @@ from datetime import datetime
 
 BATCH_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(BATCH_DIR)
-SUBMIT_SCRIPT = os.path.join(BATCH_DIR, "submit_preprocess.sh")
-MANIFEST_DIR = os.path.join(BATCH_DIR, "manifests")
-LOG_DIR = os.path.join(BATCH_DIR, "logs")
+SUBMIT_SCRIPT = os.path.join(BATCH_DIR, 'submit_preprocess.sh')
+MANIFEST_DIR = os.path.join(BATCH_DIR, 'manifests')
+LOG_DIR = os.path.join(BATCH_DIR, 'logs')
 
-# Shared, stdlib-only helpers (datasets.txt parsing, canonical repo paths).
 REPO_ROOT = os.path.dirname(REPO_DIR)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -51,105 +41,68 @@ from g5ht_common.paths import DATASETS_TXT  # noqa: E402
 
 
 def main():
-    """Parse launcher args, write the manifest and submit the preprocessing Slurm array.
-
-    Unrecognised arguments are forwarded to ``run_preprocess.py``.
-
-    Returns:
-        int: process exit code (0 on success or dry run).
-    """
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    # Parse ONLY Slurm-related arguments here.
-    # All other arguments are captured by parse_known_args() and forwarded to run_preprocess.py.
-    parser.add_argument("--datasets", default=str(DATASETS_TXT),
-                        help="Path to datasets.txt (default: g5ht-pipeline/datasets.txt).")
-    parser.add_argument("--section", default="PREPROCESS",
-                        help="Section heading in datasets.txt (default: PREPROCESS).")
-    parser.add_argument("--max-concurrent", type=int, default=0,
-                        help="Throttle simultaneously running array tasks (0 = no limit).")
-    parser.add_argument("--partition", default="ou_bcs_normal",
-                        help="Slurm partition (default: ou_bcs_normal).")
-    parser.add_argument("--time", default="1:00:00", help="Walltime per task (HH:MM:SS).")
-    parser.add_argument("--cpus", type=int, default=8, help="CPUs per task.")
-    parser.add_argument("--mem", default="256G", help="Memory per task.")
-    parser.add_argument("--account", default=None, help="Slurm account (optional).")
-    parser.add_argument("--qos", default=None, help="Slurm QOS (optional).")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Write the manifest and print the sbatch command without submitting.")
-
-    # args = Slurm config; pipeline_args = forwarded straight to run_preprocess.py
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--nd2', action='append', help='dataset nd2 path (repeatable); overrides --section')
+    parser.add_argument('--datasets', default=str(DATASETS_TXT), help='datasets.txt path')
+    parser.add_argument('--section', default='PREPROCESS', help='datasets.txt section (default PREPROCESS)')
+    parser.add_argument('--stages', default='extract,signal', help="'extract,signal' (default) or 'signal'")
+    parser.add_argument('--max-concurrent', type=int, default=0, help='throttle running array tasks (0 = no limit)')
+    parser.add_argument('--partition', default='ou_bcs_normal,mit_normal')
+    parser.add_argument('--time', default=None, help='walltime per task (default by stage)')
+    parser.add_argument('--cpus', type=int, default=8)
+    parser.add_argument('--mem', default=None, help='memory per task (default by stage)')
+    parser.add_argument('--account', default=None)
+    parser.add_argument('--qos', default=None)
+    parser.add_argument('--dry-run', action='store_true')
     args, pipeline_args = parser.parse_known_args()
 
-    datasets = parse_section(args.datasets, args.section)
+    datasets = [os.path.abspath(p) for p in args.nd2] if args.nd2 else parse_section(args.datasets, args.section)
     if not datasets:
-        print(f"No existing datasets found under section '{args.section}' in {args.datasets}")
+        print(f"No datasets (section '{args.section}' in {args.datasets})")
         return 1
+    extract = 'extract' in args.stages
+    mem = args.mem or ('64G' if extract else '24G')
+    walltime = args.time or ('2:00:00' if extract else '1:00:00')   # generous: shared FS can be slow
 
     os.makedirs(MANIFEST_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, exist_ok=True)
-
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    manifest = os.path.join(MANIFEST_DIR, f"{args.section}_{ts}.txt")
-    with open(manifest, "w") as f:
-        f.write("\n".join(datasets) + "\n")
+    tag = 'nd2' if args.nd2 else args.section
+    manifest = os.path.join(MANIFEST_DIR, f'{tag}_{datetime.now():%Y%m%d_%H%M%S}.txt')
+    with open(manifest, 'w') as f:
+        f.write('\n'.join(datasets) + '\n')
 
     n = len(datasets)
-    array = f"0-{n - 1}"
-    if args.max_concurrent and args.max_concurrent > 0:
-        array += f"%{args.max_concurrent}"
-
-    print(f"Section '{args.section}': {n} dataset(s)")
+    array = f'0-{n - 1}' + (f'%{args.max_concurrent}' if args.max_concurrent > 0 else '')
+    print(f'{n} dataset(s), stages={args.stages}, mem={mem}, time={walltime}')
     for i, d in enumerate(datasets):
-        print(f"  [{i}] {d}")
-    print(f"\nManifest: {manifest}")
+        print(f'  [{i}] {d}')
+    print(f'manifest: {manifest}')
 
-    exports = [
-        f"MANIFEST={manifest}",
-        f"REPO_DIR={REPO_DIR}",
-    ]
-
-    cmd = [
-        "sbatch",
-        "--job-name=g5ht_preprocess",
-        f"--array={array}",
-        f"--partition={args.partition}",
-        f"--time={args.time}",
-        f"--cpus-per-task={args.cpus}",
-        f"--mem={args.mem}",
-        f"--output={LOG_DIR}/%x_%A_%a.out",
-        f"--error={LOG_DIR}/%x_%A_%a.err",
-    ]
+    cmd = ['sbatch', f'--array={array}', f'--partition={args.partition}', f'--time={walltime}',
+           f'--cpus-per-task={args.cpus}', f'--mem={mem}',
+           f'--job-name=g5ht_pre_{"AB" if extract else "B"}',
+           f'--output={LOG_DIR}/%x_%A_%a.out', f'--error={LOG_DIR}/%x_%A_%a.err',
+           f'--export=ALL,MANIFEST={manifest},REPO_DIR={REPO_DIR}']
     if args.account:
-        cmd.append(f"--account={args.account}")
+        cmd.append(f'--account={args.account}')
     if args.qos:
-        cmd.append(f"--qos={args.qos}")
-
-    cmd.append("--export=ALL," + ",".join(exports))
-    cmd.append(SUBMIT_SCRIPT)
-
-    # Append the unparsed pipeline args directly to the shell script invocation
-    cmd.extend(pipeline_args)
-
-    print("\nsbatch command:\n  " + " ".join(cmd))
-
+        cmd.append(f'--qos={args.qos}')
+    cmd += [SUBMIT_SCRIPT, '--stages', args.stages] + pipeline_args
+    print('\nsbatch command:\n  ' + ' '.join(cmd))
     if args.dry_run:
-        print("\n[dry-run] Manifest written; job NOT submitted.")
+        print('\n[dry-run] manifest written; job NOT submitted.')
         return 0
-
     try:
         subprocess.run(cmd, check=True)
     except FileNotFoundError:
-        print("\nERROR: 'sbatch' not found. Run this on a Slurm login node.", file=sys.stderr)
+        print("ERROR: 'sbatch' not found (run on a Slurm node).", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as e:
-        print(f"\nERROR: sbatch failed with exit code {e.returncode}.", file=sys.stderr)
+        print(f'ERROR: sbatch failed with exit code {e.returncode}.', file=sys.stderr)
         return e.returncode
-
+    print(f'logs: {LOG_DIR}/g5ht_pre_*_<jobid>_<task>.out')
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())

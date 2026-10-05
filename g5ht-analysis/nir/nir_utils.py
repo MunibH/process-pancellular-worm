@@ -190,7 +190,7 @@ def load_sync_pkl(path: str) -> dict:
     with open(path, 'rb') as f:
         return pickle.load(f)
 
-def load_rez_h5(path, load_seg=False, load_skeleton=False):
+def load_rez_h5(path, load_seg=False, load_skeleton=False, load_per_frame=True):
     """Load the NIR result bundle saved by `nir.nir_pipeline.save_rez_h5`.
 
     Parameters
@@ -224,8 +224,9 @@ def load_rez_h5(path, load_seg=False, load_skeleton=False):
             rez["seg"] = f["seg"][:]
 
         # --- fixed-length per-frame fields (rebuild None via valid_mask) ---
+        # (the bulk of the file; skip with load_per_frame=False when only metrics are needed)
         n = len(valid)
-        pf = f["per_frame"] if "per_frame" in f else {}
+        pf = (f["per_frame"] if "per_frame" in f else {}) if load_per_frame else {}
         for key in _REZ_PER_FRAME_FIELDS:
             if key in pf:
                 rez[key] = _unstack_optional(pf[key][:], valid)

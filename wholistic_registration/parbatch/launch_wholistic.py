@@ -9,14 +9,24 @@ What it does:
   3. Submits parbatch/submit_wholistic.sh as a Slurm ARRAY job with one GPU task
      per dataset (--array=0-(N-1)), wiring everything up via --export.
 
-Run this from a Slurm login node at the wholistic_registration directory:
+Run this from a Slurm login node at the wholistic_registration directory, after setting up the
+GPU environment once with ``uv sync`` (see docs/gpu_setup.md):
 
     cd ~/code/g5ht/wholistic_registration
 
-    # Fine-tune every #WHOLISTIC dataset:
-    # uv run python parbatch/launch_wholistic.py
+    # Fine-tune every #WHOLISTIC dataset with its own benchmark selection (--preset auto, the
+    # default; 'recommended' for datasets never benchmarked). Datasets whose benchmark verdict is
+    # "none" (WHOLISTIC adds nothing beyond blur) are skipped: use registered_elastix. Datasets whose
+    # WHOLISTIC selection was benchmarked on a different elastix method than the benchmark's
+    # elastix selection (stale benchmark) are skipped with an error: re-run the benchmark.
     uv run --no-sync python parbatch/launch_wholistic.py
     uv run --no-sync python parbatch/launch_wholistic.py --time 10:00:00 -- --overwrite
+
+    # The fixed benchmarked settings for every dataset:
+    uv run --no-sync python parbatch/launch_wholistic.py --preset recommended
+    # moving mask carried through elastix's transform (needs registered_elastix_masks/ from reg.py):
+    uv run --no-sync python parbatch/launch_wholistic.py --preset warped-mask
+    uv run --no-sync python parbatch/launch_wholistic.py --preset legacy
 
     # At most 4 GPU tasks running at once:
     uv run python parbatch/launch_wholistic.py --max-concurrent 4
@@ -30,17 +40,16 @@ Run this from a Slurm login node at the wholistic_registration directory:
     # Preview only (write manifest + print sbatch command, do not submit):
     uv run python parbatch/launch_wholistic.py --dry-run
     
-TODO:
-# inside an interactive job or at the top of a run:
-nvidia-smi                      # check "CUDA Version" (driver-reported) and driver >= 525
-uv run python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-uv run python -c "import cupy; cupy.zeros(3).sum(); print('cupy OK', cupy.cuda.runtime.runtimeGetVersion())"
-If torch.cuda.is_available() returns True and CuPy runs without an nvrtc/driver error, you're fully set.
-if your setup passes these checks, you can proceed with running the wholistic registration.
-if your setup does not pass these checks, you need to resolve the CUDA / driver / CuPy issues before proceeding.
+Each task requests one GPU; wholistic_g5ht.py exits with an error instead of silently running
+on the CPU if CuPy cannot use it. To check the GPU stack from an interactive GPU job:
+
+    srun -p ou_bcs_normal --gpus=1 --time=0:15:00 --pty bash
+    nvidia-smi
+    uv run --no-sync python -c "from wholistic_registration.utils import CUPY_AVAILABLE; print(CUPY_AVAILABLE)"
 """
 
 import argparse
+import glob
 import os
 import subprocess
 import sys
@@ -73,6 +82,32 @@ def parse_section(datasets_path, section):
     ]
 
 
+def auto_status(dataset):
+    """``(status, reason)`` of ``--preset auto`` for a dataset: ``"none"`` (benchmark verdict: no
+    WHOLISTIC), ``"stale"`` (WHOLISTIC benchmarked on another elastix method than the elastix
+    selection) or ``(None, None)`` (run it). Mirrors ``wholistic_g5ht._auto_preset``."""
+    import json
+
+    from g5ht_common.imaging import VOXEL_SIZE_XYZ_UM
+
+    sel = os.path.join(REPO_ROOT, "registration_evaluation_outputs", os.path.basename(dataset.rstrip("/")),
+                       "selected_wholistic.json")
+    if not os.path.isfile(sel):
+        return None, None
+    d = json.load(open(sel))
+    vox = d.get("voxel_size_xyz_um")
+    if vox is None or any(abs(a - b) > 1e-3 for a, b in zip(vox, VOXEL_SIZE_XYZ_UM)):
+        return None, None
+    el_sel = os.path.join(os.path.dirname(sel), "selected_preset.json")
+    elastix = json.load(open(el_sel))["best_preset"] if os.path.isfile(el_sel) else None
+    if d.get("refines") is None or d["refines"] != elastix:
+        return "stale", (f"WHOLISTIC was benchmarked on elastix output {d.get('refines')!r} but the elastix "
+                         f"selection is {elastix!r}; re-run g5ht-pipeline/registration/launch_benchmark.py")
+    if d.get("best_preset") == "none":
+        return "none", d.get("reason", "no variant improves on elastix")
+    return None, None
+
+
 def main():
     """Parse args, write the dataset-directory manifest and submit the WHOLISTIC GPU Slurm array.
 
@@ -97,6 +132,8 @@ def main():
     parser.add_argument("--mem", default="32G", help="Memory per task.")
     parser.add_argument("--gpus", default="h100:1",
                         help="Slurm --gpus spec per task (WHOLISTIC needs a GPU).")
+    parser.add_argument("--preset", choices=["recommended", "warped-mask", "legacy", "auto"], default="auto",
+                        help="wholistic_g5ht.py --preset (explicit flags after -- still override it).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Write the manifest and print the sbatch command without submitting.")
     # Everything after `--` is forwarded verbatim to wholistic_g5ht.py.
@@ -104,12 +141,34 @@ def main():
                         help="Extra args forwarded to wholistic_g5ht.py (after --).")
     args = parser.parse_args()
 
+    if not glob.glob(os.path.join(WHOLISTIC_DIR, ".venv", "lib", "python*", "site-packages", "cupy")):
+        print(f"ERROR: {WHOLISTIC_DIR}/.venv has no CuPy, so every task would fail without a GPU "
+              f"backend. Run once on a login node:\n    cd {WHOLISTIC_DIR} && uv sync", file=sys.stderr)
+        if not args.dry_run:
+            return 1
+
     datasets = parse_section(args.datasets, args.section)
 
     if not datasets:
         print(f"No existing dataset directories found under section "
               f"'{args.section}' in {args.datasets}")
         return 1
+
+    if args.preset == "auto":
+        keep = []
+        for d in datasets:
+            status, reason = auto_status(d)
+            if status == "none":
+                print(f"SKIP {os.path.basename(d)}: benchmark verdict is no WHOLISTIC ({reason}). "
+                      "Use --reg-type registered_elastix downstream.")
+            elif status == "stale":
+                print(f"ERROR, SKIPPED {os.path.basename(d)}: stale benchmark: {reason}.", file=sys.stderr)
+            else:
+                keep.append(d)
+        datasets = keep
+        if not datasets:
+            print("Nothing to submit: every dataset was skipped (verdict 'no WHOLISTIC' or a stale benchmark).")
+            return 0
 
     os.makedirs(MANIFEST_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -133,7 +192,7 @@ def main():
     extra = args.extra
     if extra and extra[0] == "--":
         extra = extra[1:]
-    extra_args = " ".join(extra)
+    extra_args = " ".join(["--preset", args.preset, *extra])
 
     exports = [
         f"MANIFEST={manifest}",

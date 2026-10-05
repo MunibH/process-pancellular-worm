@@ -216,7 +216,8 @@ def _collect_metrics(rez, groups=('locomotion', 'posture', 'confocal')):
     return metrics
 
 
-def load_behavior(nir_path, sync_path, params_path=None, pumps_path=None, load_seg=False, load_skeleton=False):
+def load_behavior(nir_path, sync_path, params_path=None, pumps_path=None, load_seg=False, load_skeleton=False,
+                  load_per_frame=True):
     """
     Load NIR results + sync mapping + params in one call, and precompute the
     confocal-rate behavior traces used throughout the notebook (velocity,
@@ -225,7 +226,7 @@ def load_behavior(nir_path, sync_path, params_path=None, pumps_path=None, load_s
     nir_path, sync_path : paths to nir_rez.h5 / sync_results.h5
     params_path         : path to nir_params.json, or None to use defaults
     """
-    rez = nru.load_rez_h5(nir_path, load_seg=load_seg, load_skeleton=load_skeleton)
+    rez = nru.load_rez_h5(nir_path, load_seg=load_seg, load_skeleton=load_skeleton, load_per_frame=load_per_frame)
     sync = nru.load_sync_h5(sync_path)
     if params_path is not None and os.path.exists(params_path):
         p = Params(**json.load(open(params_path, 'r')))

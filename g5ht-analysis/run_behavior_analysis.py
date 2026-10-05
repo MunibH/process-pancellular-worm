@@ -20,9 +20,7 @@ import matplotlib.pyplot as plt
 
 # --- project modules -------------------------------------------------------
 import utils
-import preprocess_tools.io as pio
-import preprocess_tools.params as pparams
-import preprocess_tools.figures as fig_tools
+from g5ht_preproc import load_preprocessed
 from nir.aggregate import load_behavior
 from plot_utils import default_plt_params
 
@@ -74,22 +72,19 @@ def main(argv=None):
 
     # ----------------------------------------------------------------- 0. paths
     out_dir = utils.get_output_dir(args.nd2_path)
-    dirs = fig_tools.ensure_preprocess_dirs(out_dir)
-    zarr_path = os.path.join(dirs['root'], 'preprocessed.zarr')
-    assert os.path.exists(zarr_path), (
-        f'No preprocess output in {dirs["root"]} -- run '
-        f'`python run_preprocess.py {args.nd2_path}` first.')
     cfg.fig_dir = cfg.fig_dir or os.path.join(out_dir, 'figures', 'behavior')
     os.makedirs(cfg.fig_dir, exist_ok=True)
     cfg.save(os.path.join(cfg.fig_dir, 'analysis_config.json'))
 
-    pipe_cfg, _ = pparams.load_pipeline_config(os.path.join(dirs['root'], 'config.json'))
-    print(f'OUT_DIR: {out_dir}\npreprocess: {dirs["root"]}')
-    print(f'fps={pipe_cfg.fps:.3f} Hz, mask={pipe_cfg.mask_method}, '
-          f'spatial={pipe_cfg.spatial_method}')
-
     # ------------------------------------------------------- 1. load everything
-    proc = pio.load_reliable_processed(zarr_path)
+    # g5ht_preproc output (schema v2; legacy v1 outputs are still readable). Lazy: arrays load
+    # on first access. proc.dRR0_filtered is the analysis-ready (gap-handled, zero-phase) signal.
+    proc = load_preprocessed(out_dir)
+    print(f'OUT_DIR: {out_dir}')
+    if hasattr(proc, 'meta'):
+        m = proc.meta
+        print(f"preprocess: {m['created_at']}  fps={proc.fps:.3f} Hz  correction={m['params']['correction']}  "
+              f"baseline={m['baseline']['source']}  encounter={m['encounter']['frame']} ({m['encounter']['source']})")
     print('dRR0_filtered (T,Z,H,W):', proc.dRR0_filtered.shape)
     print('valid_mask coverage: {:.1%}'.format(np.asarray(proc.valid_mask).mean()))
 

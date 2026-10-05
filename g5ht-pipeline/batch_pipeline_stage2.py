@@ -259,15 +259,14 @@ def process_dataset(nd2_path, steps, force=False):
         existing_registered = set() if force else _list_tif_indices(registered_dir)
         skipped_reg = 0
 
-        for i in tqdm(range(start_index, end_index), desc='Registering'):
-            if not force and i in existing_registered:
-                skipped_reg += 1
-                continue
-            try:
-                sys.argv = ["", pth, i, str(ZOOM)]
-                reg.main()
-            except Exception as e:
-                print(f"Error processing index {i}: {e}")
+        todo = [i for i in range(start_index, end_index) if force or i not in existing_registered]
+        skipped_reg = (end_index - start_index) - len(todo)
+        # Several volumes in parallel, each with a few threads ($G5HT_REG_THREADS, default 4): much
+        # higher throughput than one volume at a time on all cores. For a whole STAGE2 section,
+        # parbatch/launch_register.py spreads the volumes over a Slurm array instead.
+        failed = reg.register_many(pth, todo, ZOOM)
+        if failed:
+            print(f"  {len(failed)} volume(s) failed to register: {failed[:20]}{' ...' if len(failed) > 20 else ''}")
 
         if skipped_reg:
             print(f"  Skipped {skipped_reg} already-registered frame(s).")

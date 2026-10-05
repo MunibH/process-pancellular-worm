@@ -29,5 +29,17 @@
     - outputs a `orient_nose.csv` file
 3. __batch_pipeline_stage2.py__
     - add full path to .nd2 in `# STAGE2` section of `datasets.txt`
-    - performs orient, warp, register
+    - performs orient, warp, register (elastix)
+    - elastix parameters: `parbatch/launch.py --stage 2 --reg-preset <baseline|preset|p1>p2|auto>`
+      (default `auto` = the dataset's benchmark selection, or `baseline` = the original recipe at the
+      physical voxel size if the dataset was never benchmarked; `baseline_unit` = the old
+      unit-spacing registration). `--list-reg-presets` shows the presets and each dataset's benchmark
+      selection. See [`registration/README.md`](registration/README.md) for the presets, the
+      per-dataset benchmark (`registration/launch_benchmark.py`) and WHOLISTIC fine-tuning (GPU,
+      `../wholistic_registration/parbatch/launch_wholistic.py`), which only ever refines the elastix output
+    - fast step 11 for whole recordings: `parbatch/launch_register.py --reg-preset auto` (Slurm array over chunks
+      of volumes, several volumes in parallel per task; see `registration/README.md`, "Speed")
+    - writes `registered_elastix/` and `registered_elastix_masks/` (each frame's worm mask moved by the
+      same elastix transform)
+    - voxel size is 0.36 x 0.36 x 1.08 um (`../g5ht_common/imaging.py`); the ND2 metadata pixel size (0.7715) is wrong
 4. __

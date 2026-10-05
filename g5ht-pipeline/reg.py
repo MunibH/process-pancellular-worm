@@ -18,11 +18,17 @@ import itk
 import sys
 import os
 import glob
+import json
+import time
 
 
 #get channels out of stacks
 def register(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack):
 	"""Elastix-register a moving volume to the fixed volume (rigid, affine, 3x B-spline).
+
+	Legacy: images carry unit spacing (voxels), not the physical voxel size. ``main()`` no longer
+	calls this; the same recipe is the ``baseline_unit`` preset, and ``baseline`` runs it at
+	0.36 x 0.36 x 1.08 um (``registration/elastix_presets.py``).
 
 	The transform is estimated on the RFP channel, restricted to the masks, then applied
 	to GFP with transformix.
@@ -359,15 +365,25 @@ def register_without_masks(fixed_stack, moving_stack):
 	return output_stack, transform_params
 
 
-#check if output already exists
-def main():
-	"""CLI step 10 (register): register one warped volume to the fixed reference frame.
+def register_index(input_dir, index, zoom=1, preset=None, threads=None):
+	"""Register volume ``index`` of a dataset to its fixed frame and write the outputs.
 
-	Usage: ``python reg.py <out_dir> <volume_index> <zoom>``. Reads ``warped/<index>.tif``,
-	``masks/<index>.tif``, ``fixed_XXXX.tif`` and ``fixed_mask_XXXX.tif``; writes
-	``registered_elastix[_zoomN]/<index>.tif``.
+	Reads ``warped/<index>.tif``, ``masks/<index>.tif``, ``fixed_XXXX.tif`` and
+	``fixed_mask_XXXX.tif``; writes ``registered_elastix[_zoomN]/<index>.tif`` and
+	``registered_elastix[_zoomN]_masks/<index>.tif`` (the moving worm mask carried through the
+	same transform, (Z, Y, X) uint8).
+
+	Args:
+	    preset: elastix preset (see ``registration/README.md``); None = ``$G5HT_REG_PRESET`` or
+	        ``auto`` = the dataset's benchmark selection, or ``baseline`` (the original
+	        ``register()`` recipe at the physical voxel size (0.36, 0.36, 1.08) um,
+	        ``g5ht_common/imaging.py``) if the dataset has not been benchmarked.
+	        ``baseline_unit`` = the original unit-spacing ``register()``. The preset used is
+	        recorded in each output TIFF (:func:`read_registered_preset`), which
+	        ``wholistic_g5ht.py --preset auto`` checks against the benchmark.
+	    threads: elastix/ITK threads (None = ``$SLURM_CPUS_PER_TASK`` or 4).
 	"""
-	input_dir, index, zoom = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+	index, zoom = int(index), int(zoom)
 	if zoom != 1:
 		registered_pth = os.path.join(input_dir,f'registered_elastix_zoom{zoom}')
 	else:
@@ -403,12 +419,122 @@ def main():
 	
 	#register and save
 	# print('Begin registration')
-	output_stack, transform_params = register(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack)
+	# Preset: 4th CLI arg or $G5HT_REG_PRESET; default 'auto' (below), or 'baseline' without a benchmark:
+	#   baseline       register()'s recipe at the physical voxel size
+	#   baseline_unit  the original unit-spacing register() (legacy reference)
+	#   <preset>       a preset from registration/elastix_presets.py, e.g. ncc_g6_be10
+	#   <p1>><p2>...   per-frame fallback chain (next preset if a result folds / does not improve)
+	#   auto           the dataset's benchmark selection (registration_evaluation_outputs/<dataset>/selected_preset.json)
+	preset = preset or os.environ.get('G5HT_REG_PRESET', 'auto')
+	if preset == 'auto':
+		from registration.adaptive import load_selected_preset
+		preset = load_selected_preset(input_dir)
+	from registration.data import DEFAULT_SPACING_XYZ
+	from registration.elastix_register import register_volume
+	from registration.adaptive import register_with_fallback
+	# Physical voxel size (0.36, 0.36, 1.08) um from g5ht_common/imaging.py; ndi.zoom'd z shrinks dz.
+	spacing = (DEFAULT_SPACING_XYZ[0], DEFAULT_SPACING_XYZ[1], DEFAULT_SPACING_XYZ[2] / zoom)
+	if zoom != 1 and '_iso' in preset:
+		raise ValueError(f'{preset!r} already upsamples z; use zoom 1')
+	if '>' in preset:
+		res, attempts = register_with_fallback(fixed_stack, moving_stack, fixed_mask, moving_mask, preset.split('>'),
+											   spacing_xyz=spacing, threads=threads)
+		print(f'volume {index}: ' + ', '.join(f"{a['preset']}={'ok' if a['accepted'] else 'rejected'}" for a in attempts))
+	else:
+		res = register_volume(fixed_stack, moving_stack, fixed_mask, moving_mask, preset, spacing_xyz=spacing,
+							  diagnostics=False, threads=threads)
+	output_stack = res.registered.astype(np.uint16)
+	# The moving worm mask in the fixed frame (same transform, nearest neighbour), for WHOLISTIC
+	# --moving-mask warped and for mask-obedience QC.
+	if res.moving_mask_reg is not None:
+		mask_dir = registered_pth + '_masks'
+		os.makedirs(mask_dir, exist_ok=True)
+		tifffile.imwrite(os.path.join(mask_dir, f'{index:04d}.tif'), res.moving_mask_reg.astype(np.uint8),
+						 compression='zlib')
 	# output_stack, transform_params = register_test(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack)
 	# output_stack, transform_params = register_munib(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack)
 	# output_stack, transform_params = register_simple(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack)
 	# output_stack, transform_params = register_fast(fixed_stack, fixed_mask_stack, moving_stack, moving_mask_stack)
 	# output_stack, transform_params = register_without_masks(fixed_stack, moving_stack)
 
-	tifffile.imwrite(output_path, output_stack, imagej=True)
+	# Record the preset (as given, e.g. a chain 'p1>p2') so WHOLISTIC can check it refines the benchmarked input.
+	tifffile.imwrite(output_path, output_stack, imagej=True, metadata={'Info': json.dumps({PRESET_KEY: preset})})
 	# print(f'Registered stack {index}!')
+
+
+
+PRESET_KEY = 'g5ht_reg_preset'
+
+
+def read_registered_preset(path):
+	"""The elastix preset recorded in a ``registered_elastix/<i>.tif`` by :func:`register_index`, or None
+	(volumes written before presets were recorded)."""
+	with tifffile.TiffFile(path) as t:
+		info = (t.imagej_metadata or {}).get('Info')
+	try:
+		return json.loads(info).get(PRESET_KEY) if info else None
+	except ValueError:
+		return None
+
+
+def _worker(args):
+	"""Process-pool task: register one volume; returns (index, error message or None, seconds)."""
+	input_dir, index, zoom, preset, threads = args
+	t0 = time.time()
+	try:
+		register_index(input_dir, index, zoom, preset, threads)
+		return index, None, time.time() - t0
+	except Exception as e:  # one bad volume must not stop the others
+		return index, f'{type(e).__name__}: {e}', time.time() - t0
+
+
+def register_many(input_dir, indices, zoom=1, preset=None, workers=None, threads=None):
+	"""Register many volumes of one dataset in parallel (the fast path for whole recordings).
+
+	elastix scales poorly with threads, so throughput is much higher with several volumes in
+	flight, each using a few threads, than with one volume using every core. The default splits
+	``$SLURM_CPUS_PER_TASK`` (or ``os.cpu_count()``) into ``workers`` processes of ``threads``
+	threads each, ``threads`` = ``$G5HT_REG_THREADS`` or 4.
+
+	``preset='auto'`` is resolved once here. Returns the list of indices that failed.
+	"""
+	from concurrent.futures import ProcessPoolExecutor
+	import multiprocessing as mp
+
+	indices = [int(i) for i in indices]
+	if not indices:
+		return []
+	preset = preset or os.environ.get('G5HT_REG_PRESET', 'auto')
+	if preset == 'auto':
+		from registration.adaptive import load_selected_preset
+		preset = load_selected_preset(input_dir)
+	total = int(os.environ.get('SLURM_CPUS_PER_TASK', os.cpu_count() or 4))
+	threads = int(threads or os.environ.get('G5HT_REG_THREADS', 4))
+	workers = max(1, min(int(workers or total // threads), len(indices)))
+	print(f'[register_many] {len(indices)} volume(s), preset {preset!r}, {workers} worker(s) x {threads} thread(s)',
+		  flush=True)
+	t0, failed = time.time(), []
+	jobs = [(input_dir, i, zoom, preset, threads) for i in indices]
+	# spawn: never fork a process that has already initialized ITK's thread pool
+	with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context('spawn')) as ex:
+		for n, (i, err, dt) in enumerate(ex.map(_worker, jobs), 1):
+			if err:
+				failed.append(i)
+				print(f'  volume {i}: FAILED {err}', flush=True)
+			elif n % max(1, len(jobs) // 20) == 0 or n == len(jobs):
+				el = time.time() - t0
+				print(f'  {n}/{len(jobs)} done ({dt:.0f} s for volume {i}; {el / n:.1f} s/volume wall, '
+					  f'ETA {el / n * (len(jobs) - n) / 60:.0f} min)', flush=True)
+	print(f'[register_many] done in {(time.time() - t0) / 60:.1f} min; {len(failed)} failed', flush=True)
+	return failed
+
+
+def main():
+	"""CLI: ``python reg.py <dataset_dir> <volume_index> <zoom> [preset]`` registers one volume
+	(see :func:`register_index`); use :func:`register_many` / ``parbatch/launch_register.py`` for
+	whole recordings."""
+	register_index(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else None)
+
+
+if __name__ == "__main__":
+	main()

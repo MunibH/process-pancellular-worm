@@ -225,7 +225,7 @@ def get_stack_from_nd2(input_nd2, index, noise_stack, stack_shape=(41, 2, 512, 5
 
 def get_stack_z_coordinates(input_nd2, index, stack_shape=(41, 2, 512, 512), trim=2):
     # NOT COMPLETED
-    """get piezo z-coordinates. in Albert's g5-ht recordings each z step is 1.08 um and voxels are 0.36 um^3
+    """get piezo z-coordinates. in Albert's g5-ht recordings each z step is 1.08 um and pixels are 0.36 x 0.36 um (voxel 0.36 x 0.36 x 1.08 um, see g5ht_common/imaging.py)
     The zstep value can be different in Munib's recordings"""
     stack = np.zeros(stack_shape, np.float32)
     frame_indices = np.arange(stack_shape[0] * index, stack_shape[0] * (index + 1))

@@ -4,8 +4,8 @@
 This script replicates every check in validate_processed_output.ipynb, writing the
 same text metrics, plots, montages, and movies — without requiring a Jupyter kernel.
 
-Intended to be called by parbatch/run_validation.py (and ultimately from the Slurm
-array job submitted by parbatch/launch_validation.py), but can also be run directly:
+Intended to be called from the Slurm array job submitted by parbatch/launch_validation.py
+(via parbatch/submit_validation.sh), but can also be run directly:
 
     # Validate one dataset (manual run):
     cd ~/code/g5ht/g5ht-pipeline
@@ -20,9 +20,16 @@ array job submitted by parbatch/launch_validation.py), but can also be run direc
     uv run --no-sync python validate_processed_output.py \\
         --nd2 /path/to/dataset.nd2 --noise-path noise/noise_111125.tif
 
+Registration (steps 11/12) is evaluated on EVERY registered volume (no frame skipping):
+each volume is read once, in parallel ($SLURM_CPUS_PER_TASK workers), and that single
+pass produces the per-frame NCC/nMSE metrics, the temporal-std map and all full-length
+movies. Movie intensity ranges (rmax/gmax) follow the strain-based defaults used in
+pipeline.ipynb (ISg5HT 850/150, gfp 1000/400, exg5HT 400/100).
+
 Outputs (all under <OUT_DIR>/validation/):
     summary.csv                       — aggregated pass/warn/fail metrics
-    00_inventory.csv                  — artifact presence table
+    verdict.txt                       — PASS/WARN/FAIL + reprocess hints (read by check_status.py)
+    00_inventory.csv                  — artifact presence table (+ missing volume numbers)
     shear/01_shear_zmontage.png
     shear/01_shear_raw_vs_corrected.png  (only if raw .nd2 is accessible)
     channel/02_channel_alignment.png
@@ -36,15 +43,24 @@ Outputs (all under <OUT_DIR>/validation/):
     warp/09_warped.png
     fixed/10_fixed.png
     registration/11_registration.png
-    registration/11_fixed_vs_registered.mp4
+    registration/11_worst_frames.png          — fixed/registered overlays of lowest-NCC volumes
+    registration/11_fixed_vs_registered.mp4   — fixed | elastix side-by-side, all volumes
+    registration/registered_elastix.mp4       — GFP/RFP MIP movie, all volumes
+    registration/registered_elastix_overlay.mp4  — fixed (magenta) vs elastix (green), all volumes
+    registration/registration_per_frame.csv   — per-volume NCC/nMSE (elastix, finetuned, warped)
     finetuned/12_finetuned.png
-    finetuned/12_elastix_vs_finetuned.mp4
+    finetuned/12_worst_frames.png
+    finetuned/12_elastix_vs_finetuned.mp4     — elastix | finetuned side-by-side, all volumes
+    finetuned/registered_finetuned.mp4
+    finetuned/registered_finetuned_overlay.mp4
 """
 
 import argparse
 import glob
 import json
+import multiprocessing as mp
 import os
+import re
 import sys
 import warnings
 from datetime import datetime
@@ -81,8 +97,14 @@ INPUT_ND2_PTH: str
 STACK_LENGTH: int
 NOISE_PTH: str
 SUMMARY: list   # collected metrics -> written to validation/summary.csv at the end
+RMAX: float     # movie display range, RFP (structural) channel
+GMAX: float     # movie display range, GFP channel
 
 height = width = num_channels = None
+
+CONFOCAL_FPS = 1 / 0.533   # volumes per second (for the time stamp burned into movies)
+MOVIE_FPS = 10
+N_WORKERS = max(1, int(os.environ.get('SLURM_CPUS_PER_TASK', 0) or os.cpu_count() or 1))
 
 
 # -------------------------------------------------------------------------------
@@ -112,8 +134,21 @@ def list_tifs(subdir):
 
 
 def frame_num(path):
-    stem = Path(path).stem
-    return int(stem[:4]) if stem[:4].isdigit() else -1
+    """Volume number from a file name: '0042.tif' -> 42, 'fixed_0676.tif' -> 676 (last 4-digit run)."""
+    m = re.findall(r'\d{4}', Path(path).stem)
+    return int(m[-1]) if m else -1
+
+
+def get_display_range(nd2_path):
+    """Strain-based (rmax, gmax) movie clip values — same defaults as pipeline.ipynb."""
+    name = Path(nd2_path).name.lower()
+    if 'isg5ht' in name:
+        return 850, 150
+    if 'exg5ht' in name:
+        return 400, 100
+    if 'gfp' in name:
+        return 1000, 400
+    return 850, 150
 
 
 def read_tif(path):
@@ -193,28 +228,184 @@ def montage(images, ncols=8, titles=None, cmap=None, scale=1.8, suptitle=None):
     return fig
 
 
-def write_movie(frames, name, fps=10, subdir='.'):
-    if not len(frames):
-        print('  (no frames, movie skipped)', flush=True)
-        return None
-    d = VAL_DIR / subdir
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / name
-    h, w = frames[0].shape[:2]
+# -------------------------------------------------------------------------------
+# Full-length registered-volume scan (one parallel read per volume)
+# -------------------------------------------------------------------------------
+
+_W = {}   # per-worker state, set once by _init_reg_worker (avoids re-pickling the fixed frame)
+
+
+def _init_reg_worker(fixed_rfp_raw, fixed_rfp_norm, fmask2d, rmax, gmax):
+    _W.update(fixed_raw=fixed_rfp_raw, fixed_norm=fixed_rfp_norm, mask=fmask2d,
+              rmax=float(rmax), gmax=float(gmax))
+
+
+def _label(img, text, sub=None):
+    cv2.putText(img, text, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    if sub:
+        cv2.putText(img, sub, (8, img.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    return img
+
+
+def _clip8(a, hi):
+    return (np.clip(a / float(hi), 0, 1) * 255).astype(np.uint8)
+
+
+def rgb_abs(mip2, rmax, gmax):
+    """(2, H, W) MIP -> uint8 RGB with fixed clip values (R=RFP/rmax, G=GFP/gmax), as in pipeline movies."""
+    rgb = np.zeros((*mip2.shape[1:], 3), np.uint8)
+    rgb[..., 0] = _clip8(mip2[1], rmax)
+    rgb[..., 1] = _clip8(mip2[0], gmax)
+    return rgb
+
+
+def _reg_frame_worker(task):
+    """Read one registered volume -> metrics + uint8 RGB (GFP/RFP) and overlay frames."""
+    idx, path = task
+    fn = frame_num(path)
+    t = f'vol {fn:04d}  t={(fn if fn >= 0 else idx) / CONFOCAL_FPS:.1f}s'
     try:
-        vw = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
-        for f in frames:
-            img = f if f.dtype == np.uint8 else (np.clip(f, 0, 1) * 255).astype(np.uint8)
-            if img.ndim == 2:
-                img = np.repeat(img[..., None], 3, -1)
-            vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-        vw.release()
-        print(f'  saved movie  {p.relative_to(VAL_DIR)}  ({len(frames)} frames @ {fps}fps)',
-              flush=True)
-        return p
+        m = mip_z(read_tif(path)).astype(np.float32)   # (C, H, W)
+        rfp_norm = norm_pct(m[1])
+        rgb = rgb_abs(m, _W['rmax'], _W['gmax'])
+        ov = np.zeros_like(rgb)
+        f8 = _clip8(_W['fixed_raw'], _W['rmax'])
+        ov[..., 0] = f8; ov[..., 2] = f8; ov[..., 1] = _clip8(m[1], _W['rmax'])
+        return dict(frame=fn, ok=True, error='',
+                    ncc=ncc(rfp_norm, _W['fixed_norm'], _W['mask']),
+                    nmse=nmse(rfp_norm, _W['fixed_norm'], _W['mask']),
+                    rfp_norm=rfp_norm,
+                    rgb=_label(rgb, t),
+                    overlay=_label(ov, t, 'magenta=fixed  green=registered'))
     except Exception as e:
-        print(f'  [WARN] movie writing failed: {e}', flush=True)
-        return None
+        return dict(frame=fn, ok=False, error=f'{type(e).__name__}: {e}',
+                    ncc=np.nan, nmse=np.nan, rfp_norm=None, rgb=None, overlay=None)
+
+
+class _MovieWriter:
+    """Thin cv2.VideoWriter wrapper: RGB uint8 in, lazily opened on the first frame."""
+
+    def __init__(self, name, subdir, fps=MOVIE_FPS):
+        d = VAL_DIR / subdir
+        d.mkdir(parents=True, exist_ok=True)
+        self.path, self.fps, self.vw, self.n, self.shape = d / name, fps, None, 0, None
+
+    def write(self, rgb):
+        if self.vw is None:
+            self.shape = rgb.shape[:2]
+            h, w = self.shape
+            self.vw = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*'mp4v'),
+                                      self.fps, (w, h))
+            if not self.vw.isOpened():
+                raise RuntimeError(f'cv2.VideoWriter could not open {self.path}')
+        if rgb.shape[:2] != self.shape:
+            rgb = cv2.resize(rgb, self.shape[::-1])
+        self.vw.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        self.n += 1
+
+    def close(self):
+        if self.vw is not None:
+            self.vw.release()
+            print(f'  saved movie  {self.path.relative_to(VAL_DIR)}  ({self.n} frames @ {self.fps}fps)',
+                  flush=True)
+
+
+def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, keep_rgb=False):
+    """Read every volume in OUT_DIR/<subdir> once (in parallel) and write all full-length movies.
+
+    Writes  <out_subdir>/<subdir>.mp4, <out_subdir>/<subdir>_overlay.mp4 and, if given,
+    side_by_side=(name, left) where `left` is either an RGB image (static) or a dict
+    {frame_num: RGB} (matched by volume number).
+
+    Returns dict(df=per-frame DataFrame[frame, ncc, nmse, ok, error],
+                 tstd=temporal std of normalised RFP MIP (H, W), rgb={frame: RGB} if keep_rgb).
+    """
+    files = list_tifs(subdir)
+    fixed_mip = mip_z(fixed_vol).astype(np.float32)
+    init = (fixed_mip[1], norm_pct(fixed_mip[1]), fmask2d, RMAX, GMAX)
+    blank = np.zeros((*fixed_mip.shape[1:], 3), np.uint8)
+
+    w_reg = _MovieWriter(f'{subdir}.mp4', out_subdir)
+    w_ov = _MovieWriter(f'{subdir}_overlay.mp4', out_subdir)
+    w_sbs = _MovieWriter(side_by_side[0], out_subdir) if side_by_side else None
+
+    rows, kept = [], {}
+    s1 = s2 = None; n_ok = 0
+    tasks = list(enumerate(map(str, files)))
+    print(f'  scanning {len(files)} volumes in {subdir}/ with {N_WORKERS} worker(s)...', flush=True)
+    pool = mp.get_context('fork').Pool(N_WORKERS, _init_reg_worker, init) if N_WORKERS > 1 else None
+    if pool is None:
+        _init_reg_worker(*init)
+    it = pool.imap(_reg_frame_worker, tasks, chunksize=2) if pool else map(_reg_frame_worker, tasks)
+    try:
+        for i, r in enumerate(it):
+            rows.append({k: r[k] for k in ('frame', 'ncc', 'nmse', 'ok', 'error')})
+            if r['ok']:
+                x = r['rfp_norm'].astype(np.float64)
+                s1 = x if s1 is None else s1 + x
+                s2 = x * x if s2 is None else s2 + x * x
+                n_ok += 1
+                rgb, ov = r['rgb'], r['overlay']
+            else:
+                print(f'  [WARN] unreadable {files[i].name}: {r["error"]}', flush=True)
+                rgb = _label(blank.copy(), f'vol {r["frame"]:04d}  UNREADABLE')
+                ov = rgb
+            w_reg.write(rgb); w_ov.write(ov)
+            if w_sbs is not None:
+                left = side_by_side[1]
+                left = left.get(r['frame'], blank) if isinstance(left, dict) else left
+                w_sbs.write(np.concatenate([left, rgb], axis=1))
+            if keep_rgb:
+                kept[r['frame']] = rgb
+            if i and i % 200 == 0:
+                print(f'    {i}/{len(files)}', flush=True)
+    finally:
+        if pool is not None:
+            pool.close(); pool.join()
+        for w in (w_reg, w_ov, w_sbs):
+            if w is not None:
+                w.close()
+
+    tstd = None
+    if n_ok:
+        mean = s1 / n_ok
+        tstd = np.sqrt(np.maximum(s2 / n_ok - mean * mean, 0)).astype(np.float32)
+    return dict(df=pd.DataFrame(rows), tstd=tstd, rgb=kept)
+
+
+def worst_frames_figure(subdir, df, fixed_vol, name, out_subdir, k=8):
+    """Montage of fixed (magenta) / registered (green) RFP overlays for the k lowest-NCC volumes."""
+    d = df[df.ok].nsmallest(k, 'ncc')
+    if not len(d):
+        return
+    fixed_rfp = norm_pct(mip_z(fixed_vol)[1])
+    files = {frame_num(f): f for f in list_tifs(subdir)}
+    imgs, titles = [], []
+    for _, r in d.iterrows():
+        mov = norm_pct(mip_z(read_tif(files[int(r.frame)]))[1])
+        imgs.append(np.stack([fixed_rfp, mov, fixed_rfp], -1))
+        titles.append(f'vol {int(r.frame)}  NCC={r.ncc:.2f}')
+    fig = montage(imgs, ncols=2, titles=titles, scale=4,
+                  suptitle=f'{subdir}: lowest-NCC volumes (magenta=fixed, green=registered)')
+    save_fig(fig, name, out_subdir)
+
+
+def log_ncc_outliers(step, label, df):
+    """Count of low-NCC volumes (absolute and relative to the series) + worst offenders."""
+    d = df[df.ok]
+    if not len(d):
+        return
+    v = d.ncc.to_numpy()
+    med = float(np.median(v)); mad = float(np.median(np.abs(v - med))) * 1.4826
+    n_low = int((v < 0.5).sum())
+    n_out = int((v < med - 5 * max(mad, 0.01)).sum())
+    worst = ', '.join(f'{int(f)}({c:.2f})' for f, c in d.nsmallest(5, 'ncc')[['frame', 'ncc']].to_numpy())
+    log_metric(step, f'volumes with NCC<0.5 ({label})', f'{n_low}/{len(v)}',
+               'ok' if n_low <= 0.02 * len(v) else 'warn', f'worst: {worst}')
+    log_metric(step, f'NCC outlier volumes ({label}, <median-5*MAD)', n_out,
+               'ok' if n_out <= 0.02 * len(v) else 'warn')
+    log_metric(step, f'RFP NCC to fixed ({label}, min)', float(v.min()))
 
 
 # -------------------------------------------------------------------------------
@@ -245,10 +436,15 @@ def step0_inventory():
     rows = []
     for label, art, typ in artifacts:
         if typ == 'dir':
-            d = Path(OUT_DIR) / art
-            n = len(list(d.glob('*.tif'))) if d.is_dir() else 0
+            nums = {frame_num(f) for f in list_tifs(art)}
+            n = len(nums)
+            missing = sorted(set(range(num_frames)) - nums) if n else []
             rows.append(dict(step=label, artifact=art, present=n > 0, count=n,
-                             detail=f'{n}/{num_frames} tif'))
+                             detail=f'{n}/{num_frames} tif',
+                             missing=_fmt_ranges(missing)))
+            if missing:
+                log_metric(label.split()[0], f'{art} missing volumes', len(missing), 'warn',
+                           _fmt_ranges(missing)[:200])
         elif typ == 'glob':
             g = list(Path(OUT_DIR).glob(art))
             rows.append(dict(step=label, artifact=art, present=len(g) > 0, count=len(g),
@@ -263,6 +459,19 @@ def step0_inventory():
     log_metric('0', 'artifacts_present', f'{n_present}/{len(inventory)}',
                'ok' if n_present == len(inventory) else 'warn')
     print(inventory.to_string(), flush=True)
+
+
+def _fmt_ranges(nums):
+    """[0,1,2,5,7,8] -> '0-2,5,7-8'."""
+    out, nums = [], sorted(nums)
+    i = 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f'{nums[i]}-{nums[j]}')
+        i = j + 1
+    return ','.join(out)
 
 
 def step1_shear():
@@ -370,9 +579,11 @@ def step3_bleach():
             ax[ci].plot(pre_n, pre_s[:, ci].mean(axis=(1, 2)), color=col, alpha=.35, label='pre (aligned)')
         qm = post_s[:, ci].mean(axis=(1, 2))
         ax[ci].plot(post_n, qm, color=col, label='post (bleach corr.)')
-        slope = float(np.polyfit(np.arange(len(qm)), qm, 1)[0])
-        log_metric(step, f'{cname} residual slope/frame', slope,
-                   'ok' if abs(slope) < (qm.mean() * 0.002 + 1) else 'warn')
+        slope = float(np.polyfit(post_n, qm, 1)[0])   # per volume (post_n are real volume numbers)
+        drift_pct = 100 * abs(slope) * (post_n[-1] - post_n[0]) / max(float(qm.mean()), 1e-8)
+        log_metric(step, f'{cname} residual slope/volume', slope)
+        log_metric(step, f'{cname} residual linear drift (% of mean)', drift_pct,
+                   'ok' if drift_pct < 15 else 'warn', 'fitted change over the recording')
         ax[ci].set_title(f'{cname} mean intensity'); ax[ci].set_xlabel('volume'); ax[ci].legend()
     fig.tight_layout()
     save_fig(fig, '03_bleach_correction.png', 'bleach')
@@ -426,10 +637,17 @@ def step5_zselection():
         ax[2].set_xlabel('volume'); ax[2].set_title('usable sharp z-slices')
         log_metric(step, 'n_usable min', int(zdf['n_usable'].min()),
                    'ok' if zdf['n_usable'].min() > 0 else 'fail')
+    slots = [c for c in zdf.columns if c.startswith('slot_')]
     if 'needs_padding' in zdf:
         npad = int(zdf['needs_padding'].sum())
-        log_metric(step, 'frames needing padding', f'{npad}/{len(zdf)}',
-                   'ok' if npad < 0.2 * len(zdf) else 'warn')
+        log_metric(step, 'frames needing padding', f'{npad}/{len(zdf)}', 'info',
+                   'any padded slot counts; see padded slot fraction')
+    if slots and 'n_usable' in zdf:
+        frac = 1 - zdf['n_usable'].to_numpy() / len(slots)
+        log_metric(step, 'padded slot fraction (mean)', float(frac.mean()),
+                   'ok' if frac.mean() < 0.25 else 'warn', f'{len(slots)} slots/volume')
+        log_metric(step, 'padded slot fraction (max)', float(frac.max()),
+                   'ok' if frac.max() < 0.5 else 'warn')
     fig.tight_layout()
     save_fig(fig, '05_zselection.png', 'zselection')
 
@@ -540,10 +758,23 @@ def step8_orient():
     n_flip = int((jumps > 0.5 * span).sum())
     log_metric(step, 'suspected orientation flips', n_flip,
                'ok' if n_flip < 0.05 * len(ks) else 'warn', f'span~{span:.0f}px')
+    fcsv = Path(OUT_DIR) / 'oriented_flips.csv'
+    flagged = []
+    if fcsv.exists():
+        fdf = pd.read_csv(fcsv)
+        if 'flagged' in fdf:
+            flagged = fdf.loc[fdf.flagged.astype(bool), 'volume'].astype(int).tolist()
+            log_metric(step, 'oriented_flips.csv flagged', f'{len(flagged)}/{len(fdf)}',
+                       'ok' if len(flagged) < 0.05 * len(fdf) else 'warn',
+                       _fmt_ranges(flagged)[:200])
 
     fig, ax = plt.subplots(1, 2, figsize=(12, 4))
     ax[0].plot(ks[1:], jumps); ax[0].set_xlabel('volume'); ax[0].set_ylabel('head jump (px)')
-    ax[0].axhline(0.5 * span, color='r', ls='--', label='flip threshold'); ax[0].legend()
+    ax[0].axhline(0.5 * span, color='r', ls='--', label='flip threshold')
+    if flagged:
+        fj = dict(zip(ks[1:], jumps))
+        ax[0].plot(flagged, [fj.get(v, 0) for v in flagged], 'rx', label='flagged (orient)')
+    ax[0].legend()
     ax[0].set_title('head endpoint displacement')
     if has('oriented_stack.tif'):
         ost = read_tif(Path(OUT_DIR) / 'oriented_stack.tif')
@@ -596,10 +827,16 @@ def step10_fixed():
     cand = Path(OUT_DIR) / 'fixed_frame_candidates.csv'
     if cand.exists():
         cdf = pd.read_csv(cand)
-        cols = [c for c in ['straightness', 'sharpness', 'zncc', 'n_usable'] if c in cdf.columns]
+        cols = [c for c in ['straightness_norm', 'sharpness_norm', 'zncc_norm', 'n_usable_norm',
+                            'temporal_weight_norm', 'composite_score'] if c in cdf.columns]
+        if not cols:
+            cols = [c for c in ['straightness', 'sharpness', 'zncc', 'n_usable'] if c in cdf.columns]
         if cols:
-            cdf.set_index('frame')[cols].plot(kind='bar', ax=ax[1])
-            ax[1].set_title('fixed-frame candidate scores')
+            cdf.head(10).set_index('frame')[cols].plot(kind='bar', ax=ax[1])
+            ax[1].set_title('fixed-frame candidate scores (top 10, normalised)')
+            ax[1].legend(fontsize=7)
+        if (Path(OUT_DIR) / 'fixed_frame.txt').exists():
+            log_metric(step, 'fixed frame pinned', 'fixed_frame.txt', 'info')
     else:
         ax[1].axis('off')
     fig.tight_layout()
@@ -608,61 +845,66 @@ def step10_fixed():
 
 
 def step11_registration(fx, fm):
+    """Elastix registration, evaluated on every volume. Returns the scan result (or None)."""
     print('\n== 11 · Registration (elastix) ==', flush=True)
     step = '11'
     rfiles = list_tifs('registered_elastix')
     if not rfiles or not fx:
         log_metric(step, 'registered_elastix',
                    'MISSING' if not rfiles else 'no fixed frame', 'fail')
-        return None, None
+        return None
 
-    fixed_rfp = norm_pct(mip_z(read_tif(fx[0]))[1])
+    fixed_vol = read_tif(fx[0])
+    fixed_rfp = norm_pct(mip_z(fixed_vol)[1])
     fmask2d = read_tif(fm[0]).astype(bool) if fm else np.ones_like(fixed_rfp, bool)
-    stride = max(1, len(rfiles) // 80)
+    fixed_rgb = _label(rgb_abs(mip_z(fixed_vol).astype(np.float32), RMAX, GMAX),
+                       f'fixed vol {frame_num(fx[0]):04d}')
 
-    def series_sim(files):
-        nccs, mses, mips = [], [], []
-        for f in files[::stride]:
-            rfp = norm_pct(mip_z(read_tif(f))[1])
-            nccs.append(ncc(rfp, fixed_rfp, fmask2d))
-            mses.append(nmse(rfp, fixed_rfp, fmask2d))
-            mips.append(rfp)
-        return np.array(nccs), np.array(mses), np.array(mips)
-
-    ncc_reg, mse_reg, mips_reg = series_sim(rfiles)
-    tstd_reg = mips_reg.std(axis=0)
-    log_metric(step, 'RFP NCC to fixed (elastix, mean)', float(ncc_reg.mean()),
-               'ok' if ncc_reg.mean() > 0.6 else 'warn')
-    log_metric(step, 'RFP nMSE to fixed (elastix, mean)', float(mse_reg.mean()))
+    res = scan_registered('registered_elastix', fixed_vol, fmask2d, 'registration',
+                          side_by_side=('11_fixed_vs_registered.mp4', fixed_rgb), keep_rgb=True)
+    df, tstd_reg = res['df'], res['tstd']
+    n_bad = int((~df.ok).sum())
+    log_metric(step, 'unreadable registered volumes', n_bad, 'ok' if n_bad == 0 else 'fail')
+    if tstd_reg is None:
+        return None
+    d = df[df.ok]
+    log_metric(step, 'RFP NCC to fixed (elastix, mean)', float(d.ncc.mean()),
+               'ok' if d.ncc.mean() > 0.6 else 'warn', f'all {len(d)} volumes')
+    log_metric(step, 'RFP nMSE to fixed (elastix, mean)', float(d.nmse.mean()))
     log_metric(step, 'temporal std in worm (elastix)', float(tstd_reg[fmask2d].mean()), 'ok')
+    log_ncc_outliers(step, 'elastix', df)
 
-    ncc_w = None
+    # warped (pre-registration) baseline on a sample of volumes; compared at the same volumes
     wfiles = list_tifs('warped')
+    df['ncc_warped'] = np.nan
     if wfiles:
-        ncc_w, mse_w, _ = series_sim(wfiles)
-        log_metric(step, 'RFP NCC to fixed (warped, mean)', float(ncc_w.mean()))
-        log_metric(step, 'NCC improvement (elastix - warped)', float(ncc_reg.mean() - ncc_w.mean()),
-                   'ok' if ncc_reg.mean() >= ncc_w.mean() else 'warn')
+        wsel = wfiles[::max(1, len(wfiles) // 80)]
+        wncc = {frame_num(f): ncc(norm_pct(mip_z(read_tif(f))[1]), fixed_rfp, fmask2d) for f in wsel}
+        df['ncc_warped'] = df.frame.map(wncc)
+        both = df[df.ok & df.ncc_warped.notna()]
+        if len(both):
+            log_metric(step, 'RFP NCC to fixed (warped, mean, sampled)', float(both.ncc_warped.mean()))
+            gain = float(both.ncc.mean() - both.ncc_warped.mean())
+            log_metric(step, 'NCC improvement (elastix - warped)', gain, 'ok' if gain >= 0 else 'warn',
+                       f'{len(both)} matched volumes')
 
     fig, ax = plt.subplots(1, 3, figsize=(15, 4))
-    if ncc_w is not None:
-        ax[0].plot(ncc_w, alpha=.6, label='warped')
-    ax[0].plot(ncc_reg, label='elastix'); ax[0].set_xlabel('frame (sampled)')
-    ax[0].set_title('RFP NCC to fixed'); ax[0].legend()
+    if df.ncc_warped.notna().any():
+        ax[0].plot(df.frame, df.ncc_warped, '.', ms=3, alpha=.6, label='warped (sampled)')
+    ax[0].plot(df.frame, df.ncc, lw=.8, label='elastix')
+    ax[0].set_xlabel('volume'); ax[0].set_title('RFP NCC to fixed'); ax[0].legend()
     im = ax[1].imshow(tstd_reg, cmap='inferno'); ax[1].axis('off')
     ax[1].set_title('temporal std (elastix)'); plt.colorbar(im, ax=ax[1], fraction=.03)
-    ax[2].imshow(fixed_rfp, cmap='gray'); ax[2].axis('off'); ax[2].set_title('fixed RFP')
+    ax[2].imshow(fixed_rfp, cmap='gray'); ax[2].contour(fmask2d, [0.5], colors='c', linewidths=.6)
+    ax[2].axis('off'); ax[2].set_title('fixed RFP (cyan = mask used for NCC)')
     fig.tight_layout()
     save_fig(fig, '11_registration.png', 'registration')
-
-    fixed_rgb = rgb_from_mip(mip_z(read_tif(fx[0])))
-    frames = [np.concatenate([fixed_rgb, rgb_from_mip(mip_z(read_tif(f)))], axis=1)
-              for f in rfiles[::stride]]
-    write_movie(frames, '11_fixed_vs_registered.mp4', fps=8, subdir='registration')
-    return ncc_reg, tstd_reg
+    worst_frames_figure('registered_elastix', df, fixed_vol, '11_worst_frames.png', 'registration')
+    return dict(df=df, tstd=tstd_reg, rgb=res['rgb'], fixed_vol=fixed_vol, fmask2d=fmask2d)
 
 
-def step12_finetune(fx, fm, ncc_reg, tstd_reg):
+def step12_finetune(fx, fm, reg):
+    """WHOLISTIC finetune, evaluated on every volume. Returns the per-frame DataFrame (or None)."""
     print('\n== 12 · Wholistic finetune ==', flush=True)
     step = '12'
     ffiles = list_tifs('registered_finetuned')
@@ -670,47 +912,81 @@ def step12_finetune(fx, fm, ncc_reg, tstd_reg):
         log_metric(step, 'registered_finetuned',
                    'MISSING' if not ffiles else 'no fixed frame',
                    'warn' if not ffiles else 'fail')
-        return
+        return None
 
-    fixed_rfp = norm_pct(mip_z(read_tif(fx[0]))[1])
-    fmask2d = read_tif(fm[0]).astype(bool) if fm else np.ones_like(fixed_rfp, bool)
-    stride = max(1, len(ffiles) // 80)
-    nccs, mips = [], []
-    for f in ffiles[::stride]:
-        rfp = norm_pct(mip_z(read_tif(f))[1])
-        nccs.append(ncc(rfp, fixed_rfp, fmask2d)); mips.append(rfp)
-    nccs = np.array(nccs); tstd_ft = np.array(mips).std(axis=0)
-    log_metric(step, 'RFP NCC to fixed (finetuned, mean)', float(nccs.mean()),
-               'ok' if nccs.mean() > 0.6 else 'warn')
+    fixed_vol = reg['fixed_vol'] if reg else read_tif(fx[0])
+    if reg:
+        fmask2d = reg['fmask2d']
+    else:
+        fmask2d = read_tif(fm[0]).astype(bool) if fm else np.ones(fixed_vol.shape[-2:], bool)
+    sbs = ('12_elastix_vs_finetuned.mp4', reg['rgb']) if reg and reg['rgb'] else None
+    res = scan_registered('registered_finetuned', fixed_vol, fmask2d, 'finetuned', side_by_side=sbs)
+    if reg:
+        reg['rgb'] = {}   # release the cached elastix frames
+    df, tstd_ft = res['df'], res['tstd']
+    n_bad = int((~df.ok).sum())
+    log_metric(step, 'unreadable finetuned volumes', n_bad, 'ok' if n_bad == 0 else 'fail')
+    if tstd_ft is None:
+        return df
+    d = df[df.ok]
+    log_metric(step, 'RFP NCC to fixed (finetuned, mean)', float(d.ncc.mean()),
+               'ok' if d.ncc.mean() > 0.6 else 'warn', f'all {len(d)} volumes')
+    log_metric(step, 'RFP nMSE to fixed (finetuned, mean)', float(d.nmse.mean()))
     log_metric(step, 'temporal std in worm (finetuned)', float(tstd_ft[fmask2d].mean()), 'ok')
+    log_ncc_outliers(step, 'finetuned', df)
+
+    tstd_reg = reg['tstd'] if reg else None
+    if reg:
+        m = reg['df'][['frame', 'ncc']].merge(d[['frame', 'ncc']], on='frame', suffixes=('_el', '_ft'))
+        m = m.dropna()
+        if len(m):
+            dn = m.ncc_ft - m.ncc_el
+            log_metric(step, 'NCC gain vs elastix (mean)', float(dn.mean()),
+                       'ok' if dn.mean() >= 0 else 'warn', f'{len(m)} matched volumes')
+            n_worse = int((dn < -0.05).sum())
+            log_metric(step, 'volumes worse than elastix (dNCC<-0.05)', f'{n_worse}/{len(m)}',
+                       'ok' if n_worse <= 0.05 * len(m) else 'warn')
     if tstd_reg is not None:
         improve = float(tstd_reg[fmask2d].mean() - tstd_ft[fmask2d].mean())
         log_metric(step, 'temporal-std reduction vs elastix', improve,
                    'ok' if improve >= -1e-4 else 'warn')
 
     fig, ax = plt.subplots(1, 3, figsize=(15, 4))
-    if ncc_reg is not None:
-        ax[0].plot(ncc_reg, label='elastix', alpha=.6)
-    ax[0].plot(nccs, label='finetuned'); ax[0].legend(); ax[0].set_title('RFP NCC to fixed')
-    ax[0].set_xlabel('frame (sampled)')
+    if reg:
+        ax[0].plot(reg['df'].frame, reg['df'].ncc, lw=.8, label='elastix', alpha=.6)
+    ax[0].plot(df.frame, df.ncc, lw=.8, label='finetuned'); ax[0].legend()
+    ax[0].set_title('RFP NCC to fixed'); ax[0].set_xlabel('volume')
     im = ax[1].imshow(tstd_ft, cmap='inferno'); ax[1].axis('off')
     ax[1].set_title('temporal std (finetuned)'); plt.colorbar(im, ax=ax[1], fraction=.03)
     if tstd_reg is not None:
         lim = float(tstd_reg.max())
-        d = ax[2].imshow(tstd_reg - tstd_ft, cmap='RdBu', vmin=-lim, vmax=lim)
-        ax[2].set_title('std reduction (elastix - finetuned)'); plt.colorbar(d, ax=ax[2], fraction=.03)
+        dd = ax[2].imshow(tstd_reg - tstd_ft, cmap='RdBu', vmin=-lim, vmax=lim)
+        ax[2].set_title('std reduction (elastix - finetuned)'); plt.colorbar(dd, ax=ax[2], fraction=.03)
     ax[2].axis('off')
     fig.tight_layout()
     save_fig(fig, '12_finetuned.png', 'finetuned')
+    worst_frames_figure('registered_finetuned', df, fixed_vol, '12_worst_frames.png', 'finetuned')
+    return df
 
-    rfiles = list_tifs('registered_elastix')
-    n = min(len(rfiles), len(ffiles))
-    movie_frames = []
-    for i in range(0, n, stride):
-        b = rgb_from_mip(mip_z(read_tif(ffiles[i])))
-        a = rgb_from_mip(mip_z(read_tif(rfiles[i]))) if i < len(rfiles) else None
-        movie_frames.append(np.concatenate([a, b], axis=1) if a is not None else b)
-    write_movie(movie_frames, '12_elastix_vs_finetuned.mp4', fps=8, subdir='finetuned')
+
+def write_per_frame_csv(reg, ft_df):
+    """registration/registration_per_frame.csv — one row per volume, elastix/finetuned/warped."""
+    parts = []
+    if reg is not None:
+        parts.append(reg['df'][['frame', 'ncc', 'nmse', 'ncc_warped']]
+                     .rename(columns={'ncc': 'ncc_elastix', 'nmse': 'nmse_elastix'}))
+    if ft_df is not None and len(ft_df):
+        parts.append(ft_df[['frame', 'ncc', 'nmse']]
+                     .rename(columns={'ncc': 'ncc_finetuned', 'nmse': 'nmse_finetuned'}))
+    if not parts:
+        return
+    out = parts[0]
+    for p in parts[1:]:
+        out = out.merge(p, on='frame', how='outer')
+    d = VAL_DIR / 'registration'
+    d.mkdir(parents=True, exist_ok=True)
+    out.sort_values('frame').to_csv(d / 'registration_per_frame.csv', index=False)
+    print(f'  saved  registration/registration_per_frame.csv  ({len(out)} rows)', flush=True)
 
 
 def write_summary():
@@ -776,7 +1052,7 @@ def write_summary():
 def run(nd2_path: str, stack_length: int = 41,
         noise_path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'noise', 'noise_111125.tif')):
     global OUT_DIR, VAL_DIR, num_frames, N_KEEP, z2keep
-    global HAVE_ND2, INPUT_ND2_PTH, STACK_LENGTH, NOISE_PTH, SUMMARY
+    global HAVE_ND2, INPUT_ND2_PTH, STACK_LENGTH, NOISE_PTH, SUMMARY, RMAX, GMAX
     global height, width, num_channels
 
     SUMMARY = []
@@ -786,6 +1062,7 @@ def run(nd2_path: str, stack_length: int = 41,
     import utils as pipeline_utils
 
     INPUT_ND2_PTH = nd2_path.strip()
+    RMAX, GMAX = get_display_range(INPUT_ND2_PTH)
     OUT_DIR = Path(pipeline_utils.get_output_dir(INPUT_ND2_PTH))
     VAL_DIR = OUT_DIR / 'validation'
     VAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -815,6 +1092,7 @@ def run(nd2_path: str, stack_length: int = 41,
     print(f'raw nd2    : {"found" if HAVE_ND2 else "NOT found (raw comparisons skipped)"}', flush=True)
     print(f'num volumes: {num_frames}   z-slices kept: {N_KEEP}  (z2keep={z2keep})', flush=True)
     print(f'skimage    : {HAVE_SKIMAGE}   opencv: {cv2.__version__}', flush=True)
+    print(f'workers    : {N_WORKERS}   movie range: rmax={RMAX} gmax={GMAX}', flush=True)
     print('=' * 80, flush=True)
 
     step0_inventory()
@@ -831,10 +1109,11 @@ def run(nd2_path: str, stack_length: int = 41,
     fx = fm = None
     if result10 is not None:
         fx, fm = result10
-    ncc_reg = tstd_reg = None
+    reg = ft_df = None
     if fx:
-        ncc_reg, tstd_reg = step11_registration(fx, fm)
-        step12_finetune(fx, fm, ncc_reg, tstd_reg)
+        reg = step11_registration(fx, fm)
+        ft_df = step12_finetune(fx, fm, reg)
+        write_per_frame_csv(reg, ft_df)
     write_summary()
 
 
