@@ -221,7 +221,7 @@ def get_stack_from_nd2(input_nd2, index, noise_stack, stack_shape=(41, 2, 512, 5
         new_channel = np.full(denoised[:, :1, :, :].shape, 0)
         denoised = np.concatenate([denoised, new_channel], axis=1)
 
-    return denoised[:-trim]
+    return denoised[:-trim] if trim else denoised   # [:-0] would be empty
 
 def get_stack_z_coordinates(input_nd2, index, stack_shape=(41, 2, 512, 512), trim=2):
     # NOT COMPLETED

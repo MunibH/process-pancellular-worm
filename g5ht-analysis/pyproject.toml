@@ -55,3 +55,11 @@ explicit = true
 torch = { index = "pytorch-gpu" }
 torchvision = { index = "pytorch-gpu" }
 torchaudio = { index = "pytorch-gpu" }
+
+# Install g5ht_preproc (editable) into the venv so `python -m g5ht_preproc.*` works from any cwd.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["g5ht_preproc"]

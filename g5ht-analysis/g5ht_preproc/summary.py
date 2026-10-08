@@ -18,7 +18,7 @@ def collect(nd2_paths):
     rows = []
     for nd2 in nd2_paths:
         od = io.out_dir_from(nd2)
-        s = io.read_json(os.path.join(od, 'preprocess', 'qc', 'summary.json'), {}) or {}
+        s = io.read_json(os.path.join(io.preprocess_dir(od), 'qc', 'summary.json'), {}) or {}
         enc = ann.resolve_encounter(od, s.get('encounter_suggestion'), use_auto=False)
         sug = (s.get('encounter_suggestion') or {}).get('frame')
         rows.append({
@@ -48,7 +48,7 @@ def render(rows, title='g5ht preprocessing overview') -> str:
             'suggestion', 'enc_vs_suggestion', 'baseline', 'correction', 'warnings']
     body = ''
     for r in rows:
-        rep = os.path.join(r['out_dir'], 'preprocess', 'qc', 'report.html')
+        rep = os.path.join(io.preprocess_dir(r['out_dir']), 'qc', 'report.html')
         name = (f'<a href="file://{html.escape(rep)}">{html.escape(r["dataset"])}</a>'
                 if os.path.exists(rep) else html.escape(r['dataset']))
         w = '<br>'.join(html.escape(x) for x in r['warnings'])

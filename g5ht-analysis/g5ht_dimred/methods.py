@@ -1,4 +1,5 @@
-"""Decompositions with one interface: fit_pca, fit_ica, fit_parcels, fit_dmd, fit_cpca.
+"""Decompositions with one interface: fit_pca, fit_ica, fit_nmf, fit_parcels, fit_dmd, fit_cpca,
+global_component (+ remove_global for residual decompositions).
 
 Every method returns a :class:`Decomposition`::
 
@@ -318,6 +319,104 @@ def fit_ica(d: DimRedData, k: int, pca: Optional[Decomposition] = None, restarts
     return dec
 
 
+# ======================================================================== NMF
+def _rows_mask(d: DimRedData, rows) -> np.ndarray:
+    """bool (T,) from a bool mask or an index array (bootstrap passes repeated indices)."""
+    if rows is None:
+        return d.fit_rows
+    rows = np.asarray(rows)
+    if rows.dtype == bool:
+        return rows & d.fit_rows
+    m = np.zeros(d.T, bool)
+    m[rows] = True
+    return m & d.fit_rows
+
+
+def fit_nmf(d: DimRedData, k: int, rows=None, restarts: int = 3, seed: int = 0, floor_pct: float = 5.0,
+            max_iter: int = 500) -> Decomposition:
+    """Non-negative matrix factorisation of the dR/R0 signal above its per-voxel floor.
+
+    ``X = clip(Y - q_floor, 0)`` in dR/R0 units (q_floor: per-voxel ``floor_pct`` percentile over the
+    fit rows), so both the spatial maps (unit-norm, >= 0: ROI-like) and the time courses (>= 0:
+    concentration-like) are directly interpretable. Several restarts; the reference is the run with
+    the lowest reconstruction error, ``extras['stability']`` the median matched |r| of its maps
+    across the other runs. Time courses outside the fit rows are NaN.
+    """
+    from sklearn.decomposition import NMF
+    from .validation import match_components
+    rows_b = _rows_mask(d, rows)
+    idx = np.flatnonzero(rows_b)
+    if isinstance(rows, np.ndarray) and rows.dtype != bool:       # bootstrap: repeated rows
+        idx = np.asarray(rows, int)
+    X = d.Y[idx].astype(np.float32)
+    floor = np.nanpercentile(d.Y[d.fit_rows], floor_pct, axis=0).astype(np.float32)
+    floor = np.where(np.isfinite(floor), floor, 0.0)
+    X = np.clip(np.nan_to_num(X - floor[None], nan=0.0), 0, None)
+    k = int(min(k, X.shape[0] - 1, X.shape[1] - 1))
+    runs = []
+    for r in range(max(1, restarts)):
+        nmf = NMF(n_components=k, init='nndsvda' if r == 0 else 'random', max_iter=max_iter, tol=1e-4,
+                  random_state=seed + r)
+        W = nmf.fit_transform(X)                                   # (n, k) >= 0
+        H = nmf.components_.astype(np.float32)                     # (k, V) >= 0
+        nrm = np.maximum(np.linalg.norm(H, axis=1, keepdims=True), 1e-12)
+        runs.append((float(nmf.reconstruction_err_), H / nrm, W * nrm.T))
+    runs.sort(key=lambda r: r[0])
+    err, H, W = runs[0]
+    stab = np.ones(k)
+    if len(runs) > 1:
+        ms = [match_components(H, other[1])[1] for other in runs[1:]]
+        stab = np.median(np.stack(ms), 0)
+    tc = np.full((d.T, k), np.nan, np.float32)
+    tc[idx] = W.astype(np.float32)
+    dec = _finish(d, 'nmf', (H / d.scale[None]).astype(np.float32), temporal=tc, sign=None,
+                  extras={'per_stability': stab, 'floor_dRR0': floor, 'recon_err': err},
+                  params={'k': k, 'restarts': restarts, 'floor_pct': floor_pct})
+    dec.extras['stability'] = dec.extras.pop('per_stability')
+    dec.labels = [f'NMF{i + 1}' for i in range(dec.k)]
+    return dec
+
+
+# ======================================================================== global signal / residual
+def global_component(d: DimRedData, rows=None) -> Decomposition:
+    """The population signal as a one-component decomposition.
+
+    Time course = inverse-noise-weighted mean dR/R0 over voxels (``extras['trace_dRR0']``, raw);
+    map = per-voxel regression coefficient on the centred trace (scaled units), so that
+    ``temporal @ spatial_scaled`` is the rank-1 'global' model of the scaled data.
+    """
+    rows_b = _rows_mask(d, rows)
+    idx = np.flatnonzero(rows_b)
+    w = np.where(np.isfinite(d.weight) & (d.weight > 0), d.weight, 0.0).astype(np.float64)
+    Y = np.nan_to_num(d.Y[idx]).astype(np.float64)
+    g = (Y @ w) / max(w.sum(), 1e-12)
+    gc = g - g.mean()
+    X = d.scaled(idx).astype(np.float64)
+    beta = (gc @ X) / max(float(gc @ gc), 1e-12)
+    tc = np.full((d.T, 1), np.nan, np.float32)
+    tc[idx, 0] = gc.astype(np.float32)
+    trace = np.full(d.T, np.nan, np.float32)
+    trace[idx] = g.astype(np.float32)
+    dec = _finish(d, 'global', beta[None].astype(np.float32), temporal=tc, sign=None, order=False,
+                  extras={'trace_dRR0': trace, 'mean_dRR0': float(g.mean())}, params={'k': 1})
+    dec.labels = ['global']
+    return dec
+
+
+def remove_global(d: DimRedData, glob: Decomposition, window: Optional[str] = None) -> DimRedData:
+    """Data with the rank-1 global model regressed out of every voxel (dR/R0 units); the scale is
+    kept so residual maps stay comparable with the full-data maps."""
+    from .data import restrict_rows
+    e = restrict_rows(d, d.fit_rows, window=window or d.window)
+    idx = np.flatnonzero(e.fit_rows)
+    gc = np.nan_to_num(glob.temporal[idx, 0]).astype(np.float32)
+    beta_dRR0 = (glob.spatial_scaled[0] * d.scale).astype(np.float32)
+    e.Y[idx] = e.Y[idx] - gc[:, None] * beta_dRR0[None]
+    e.center = np.nanmean(e.Y[idx] / e.scale, 0).astype(np.float32)
+    e._init_epoch_var()
+    return e
+
+
 # ======================================================================== parcellation
 def grid_connectivity(d: DimRedData) -> sparse.csr_matrix:
     """6-neighbour adjacency between kept voxels on the data grid."""
@@ -341,18 +440,19 @@ def grid_connectivity(d: DimRedData) -> sparse.csr_matrix:
 
 
 def ward_labels(d: DimRedData, embedding: np.ndarray, ks, cache_dir: Optional[str] = None) -> Dict[int, np.ndarray]:
-    """Connectivity-constrained Ward clustering, cut at several K (tree computed once)."""
+    """Connectivity-constrained Ward clustering, cut at several K (tree computed once; the joblib
+    cache lives in a temporary directory that is removed afterwards)."""
     from joblib import Memory
     from sklearn.cluster import AgglomerativeClustering
     conn = grid_connectivity(d)
-    tmp = cache_dir or tempfile.mkdtemp(prefix='g5ht_ward_')
-    mem = Memory(tmp, verbose=0)
     out = {}
-    for K in sorted(set(int(k) for k in ks)):
-        K = min(K, d.V - 1)
-        ac = AgglomerativeClustering(n_clusters=K, linkage='ward', connectivity=conn,
-                                     compute_full_tree=True, memory=mem)
-        out[K] = ac.fit_predict(embedding).astype(np.int32)
+    with tempfile.TemporaryDirectory(prefix='g5ht_ward_') as tmp:
+        mem = Memory(cache_dir or tmp, verbose=0)
+        for K in sorted(set(int(k) for k in ks)):
+            K = min(K, d.V - 1)
+            ac = AgglomerativeClustering(n_clusters=K, linkage='ward', connectivity=conn,
+                                         compute_full_tree=True, memory=mem)
+            out[K] = ac.fit_predict(embedding).astype(np.int32)
     return out
 
 
@@ -367,7 +467,8 @@ def parcel_maps(labels: np.ndarray, K: int, weight: Optional[np.ndarray] = None)
 
 def fit_parcels(d: DimRedData, n_parcels: int, pca: Decomposition, labels: Optional[np.ndarray] = None,
                 embed_k: Optional[int] = None) -> Decomposition:
-    """Spatially contiguous parcels (Ward on the PCA-denoised voxel embedding).
+    """Spatially contiguous parcels (Ward on the PCA-denoised voxel embedding). K is chosen by
+    ``validation.parcel_k_sweep`` (split-half reproducibility, then held-out LOO prediction).
 
     Time courses are inverse-noise-weighted parcel means; ``extras['traces_dRR0']`` (T, K) holds
     them in dR/R0 units, ``extras['labels']`` (V,) the parcel of every voxel.

@@ -117,3 +117,44 @@ def nan_corr(a: np.ndarray, b: np.ndarray) -> float:
     if ok.sum() < 3:
         return np.nan
     return float(np.corrcoef(a[ok], b[ok])[0, 1])
+
+
+def running_percentile(Y: np.ndarray, fps: float, window_s: float, pct: float = 20.0) -> np.ndarray:
+    """Centered running percentile along time of a (T, N) matrix, NaN-aware.
+
+    Gaps are linearly filled (edges held) before ``scipy.ndimage.percentile_filter`` and the output
+    is re-NaN'd wherever the input was NaN. A slow, robust trend estimate (photobleaching, the
+    sustained post-encounter level) that is not pulled down by transient dips as a running
+    minimum would be.
+    """
+    from scipy.ndimage import percentile_filter
+    Y = np.asarray(Y, np.float32)
+    squeeze = Y.ndim == 1
+    if squeeze:
+        Y = Y[:, None]
+    T = Y.shape[0]
+    win = int(round(window_s * fps))
+    win = max(3, min(win | 1, T if T % 2 else T - 1))     # odd, <= T
+    finite = np.isfinite(Y)
+    Z, _ = interpolate_gaps(Y)
+    zn = ~np.isfinite(Z)
+    if zn.any():
+        prev, nxt = _prev_next(zn)
+        t_idx, n_idx = np.nonzero(zn)
+        src = np.where(prev[t_idx, n_idx] >= 0, prev[t_idx, n_idx], nxt[t_idx, n_idx])
+        src = np.clip(src, 0, T - 1)
+        Z[t_idx, n_idx] = Z[src, n_idx]
+    Z = np.where(np.isfinite(Z), Z, 0.0).astype(np.float32)
+    out = percentile_filter(Z, pct, size=(win, 1), mode='nearest').astype(np.float32)
+    out[~finite] = np.nan
+    return out[:, 0] if squeeze else out
+
+
+def detrend_slow(Y: np.ndarray, fps: float, window_s: float = 90.0, pct: float = 20.0):
+    """Remove a running-percentile trend: ``Y - running_percentile(Y)``.
+
+    Returns:
+        (detrended (T, N), trend (T, N))
+    """
+    trend = running_percentile(Y, fps, window_s, pct)
+    return (np.asarray(Y, np.float32) - trend).astype(np.float32), trend

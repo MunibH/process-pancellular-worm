@@ -617,7 +617,7 @@ wheels = [
 [[package]]
 name = "g5ht-analysis"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "dash" },
     { name = "h5py" },

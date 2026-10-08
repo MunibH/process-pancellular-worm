@@ -23,8 +23,15 @@ def encounter_json_path(out_dir: str) -> str:
     return os.path.join(out_dir, 'qc', 'encounter.json')
 
 
-def annotations_path(out_dir: str) -> str:
-    return os.path.join(preprocess_dir(out_dir), 'annotations.json')
+def annotations_path(out_dir: str, for_read: bool = False) -> str:
+    """<preprocess[_tag]>/annotations.json; when reading under a tag, fall back to the untagged file so
+    manual bad frames carry over to alternative-registration runs."""
+    path = os.path.join(preprocess_dir(out_dir), 'annotations.json')
+    if for_read and not os.path.exists(path):
+        alt = os.path.join(out_dir, 'preprocess', 'annotations.json')
+        if os.path.exists(alt):
+            return alt
+    return path
 
 
 def suggestion_path(out_dir: str) -> str:
@@ -64,7 +71,7 @@ def resolve_encounter(out_dir: str, suggestion: Optional[dict] = None, use_auto:
 def manual_bad_frames(out_dir: str, T: Optional[int] = None) -> np.ndarray:
     """Sorted unique frame indices marked bad by the user."""
     frames = set(parse_frame_list(read_metadata(out_dir).get('bad_frames') or []))
-    ann = read_json(annotations_path(out_dir), {}) or {}
+    ann = read_json(annotations_path(out_dir, for_read=True), {}) or {}
     frames |= set(parse_frame_list(ann.get('bad_frames') or []))
     frames -= set(parse_frame_list(ann.get('good_frames') or []))   # explicit un-marking
     out = np.array(sorted(frames), int)
@@ -75,7 +82,7 @@ def manual_bad_frames(out_dir: str, T: Optional[int] = None) -> np.ndarray:
 
 def set_bad_frames(out_dir: str, frames, mode: str = 'replace') -> list:
     """Update preprocess/annotations.json bad frames. mode: 'replace' | 'add' | 'remove'."""
-    ann = read_json(annotations_path(out_dir), {}) or {}
+    ann = read_json(annotations_path(out_dir, for_read=True), {}) or {}
     cur = set(parse_frame_list(ann.get('bad_frames') or []))
     new = set(parse_frame_list(frames))
     if mode == 'add':
@@ -120,3 +127,33 @@ def save_encounter(out_dir: str, volume: int, t_s: Optional[np.ndarray] = None,
     if os.path.exists(path):          # keep one backup of the previous label
         os.replace(path, path + '.bak')
     return write_json(path, payload)
+
+
+def all_encounter_labels(out_dir: str) -> dict:
+    """Every encounter label found for a dataset, {source: frame}, for QC consistency warnings.
+
+    Sources: qc/encounter.json (canonical), qc/encounter.json.bak, qc/qc_session.json (NIR QC app
+    session), metadata.json ``encounter_frame``.
+    """
+    import glob
+    out = {}
+    canon = read_json(encounter_json_path(out_dir))
+    if canon and canon.get('confocal_volume') is not None:
+        out['qc/encounter.json'] = int(canon['confocal_volume'])
+    for path in sorted(glob.glob(os.path.join(out_dir, 'qc', 'encounter.json.bak*'))):
+        d = read_json(path)
+        if d and d.get('confocal_volume') is not None:
+            out['qc/' + os.path.basename(path)] = int(d['confocal_volume'])
+    sess = read_json(os.path.join(out_dir, 'qc', 'qc_session.json'))
+    if sess:
+        for key in ('confocal_volume', 'encounter_confocal_volume', 'encounter_frame'):
+            if sess.get(key) is not None:
+                out['qc/qc_session.json'] = int(sess[key])
+                break
+        enc = sess.get('encounter') if isinstance(sess.get('encounter'), dict) else None
+        if enc and enc.get('confocal_volume') is not None and 'qc/qc_session.json' not in out:
+            out['qc/qc_session.json'] = int(enc['confocal_volume'])
+    mf = read_metadata(out_dir).get('encounter_frame')
+    if mf is not None:
+        out['metadata.json'] = int(mf)
+    return out

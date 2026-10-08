@@ -7,6 +7,10 @@
 * Percentile: per-voxel low percentile of the *low-passed* signal over good frames. Taking the
   percentile after low-passing avoids the downward bias a raw low percentile has on noisy dim
   voxels (the 10th percentile of noise alone sits ~1.3 sigma below the mean).
+* Regional (``baseline_space='local'``): either per-voxel map is then smoothed over its spatial
+  neighbourhood (NaN-aware 3-D Gaussian, ``smooth_r0``). With ~4 counts of GFP a 75-frame median
+  is noisy enough that a few voxels land at R0 ~ 0 and dominate dR/R0; the regional estimate
+  removes that while keeping the slow anatomical variation of the baseline ratio.
 """
 from __future__ import annotations
 
@@ -63,3 +67,11 @@ def r0_percentile(Q_lp: np.ndarray, frame_ok: np.ndarray, pct: float) -> np.ndar
     X = Q_lp[np.asarray(frame_ok, bool)]
     with np.errstate(all='ignore'):
         return np.nanpercentile(X, pct, axis=0).astype(np.float32)
+
+
+def smooth_r0(R0: np.ndarray, sigma_um: float, voxel_um_zyx, min_weight: float = 0.3) -> np.ndarray:
+    """Regional baseline: NaN-aware 3-D Gaussian of a (Z, H, W) R0 map (sigma in um)."""
+    from .spatial import nan_gaussian, sigma_vox
+    if not sigma_um or sigma_um <= 0:
+        return np.asarray(R0, np.float32).copy()
+    return nan_gaussian(np.asarray(R0, np.float32), sigma_vox(sigma_um, voxel_um_zyx), min_weight, keep_nan=False)

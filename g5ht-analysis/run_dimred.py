@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """Validated dimensionality reduction of preprocessed g5ht recordings (g5ht_dimred).
 
-Runs the standard recipe (SVCA/null/CV rank -> PCA (union of epoch subspaces) -> ICA ->
-parcels -> DMD -> complex PCA propagation -> reliability + artifact screens -> dynamics) and
-writes <OUT_DIR>/dimred/<run>/ (decompositions, features.csv, summary.json, report.html).
-Needs a compute node (a few GB, ~10-30 min per dataset): use batch/launch_dimred_slurm.py.
+Runs the standard recipe (scale sweep -> smoothing/pooling -> per window: SVCA/null/CV rank ->
+PCA (union of epoch subspaces) -> ICA -> NMF -> parcels -> DMD -> complex PCA propagation ->
+reliability + artifact screens -> dynamics; plus encounter coding directions and the global-signal
+residual) and writes <OUT_DIR>/dimred/<run>/ (per-window decompositions, components.h5,
+features.csv, features_long.csv, rois.csv, summary.json, report.html).
+Needs a compute node (a few GB, ~15-40 min per dataset): use batch/launch_dimred_slurm.py.
 
 Examples:
     uv run --no-sync python run_dimred.py /orcd/data/.../worm001.nd2
@@ -30,9 +32,16 @@ def main():
     ap.add_argument('--section', default='PREPROCESS')
     ap.add_argument('--run', default='default', help='run name (output subfolder)')
     ap.add_argument('--set', nargs='*', default=[], metavar='KEY=VALUE', help='DimRedConfig overrides')
-    ap.add_argument('--methods', default='pca,ica,parcels,dmd,cpca')
+    ap.add_argument('--methods', default='pca,ica,nmf,parcels,dmd,cpca,coding')
+    ap.add_argument('--windows', default=None, help='comma list of all,peri,pre,post (default: config)')
+    ap.add_argument('--scale', type=float, default=None, help='smoothing sigma in um (skips the scale sweep; 0 = none)')
+    ap.add_argument('--no-sweep', action='store_true', help='use smooth_um=0 instead of the scale sweep')
     ap.add_argument('--no-figures', action='store_true')
+    ap.add_argument('--tag', default=None, help='read preprocess_<tag>/ and write dimred_<tag>/ (env G5HT_TAG)')
     a = ap.parse_args()
+    if a.tag:
+        import os
+        os.environ['G5HT_TAG'] = a.tag
     over = {}
     for it in a.set:
         k, v = it.split('=', 1)
@@ -46,7 +55,12 @@ def main():
         print(f'=== {t} ===', flush=True)
         try:
             cfg = DimRedConfig(run=a.run).update(**over)
-            run(t, cfg, figures=not a.no_figures, methods=tuple(a.methods.split(',')))
+            if a.scale is not None:
+                cfg.smooth_um = a.scale
+            elif a.no_sweep and cfg.smooth_um is None:
+                cfg.smooth_um = 0.0
+            run(t, cfg, figures=not a.no_figures, methods=tuple(a.methods.split(',')),
+                windows=a.windows.split(',') if a.windows else None)
             ok += 1
         except Exception:  # noqa: BLE001
             traceback.print_exc()

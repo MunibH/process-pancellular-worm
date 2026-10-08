@@ -15,7 +15,7 @@ Run from a login node in g5ht-analysis/ (the login node only parses + submits):
     # preview without submitting
     uv run --no-sync python batch/launch_dimred_slurm.py --dry-run
 
-Defaults: 8 CPUs, 48G, 2:00:00 (1200 frames x ~115k voxels runs in well under an hour).
+Defaults: 8 CPUs, 48G, 3:00:00 (scale sweep + 4 windows + residual: ~15-40 min; cold Lustre reads add minutes).
 """
 import argparse
 import os
@@ -42,7 +42,7 @@ def main():
     ap.add_argument('--section', default='PREPROCESS')
     ap.add_argument('--max-concurrent', type=int, default=0)
     ap.add_argument('--partition', default='ou_bcs_normal,mit_normal')
-    ap.add_argument('--time', default='2:00:00')
+    ap.add_argument('--time', default='3:00:00')
     ap.add_argument('--cpus', type=int, default=8)
     ap.add_argument('--mem', default='48G')
     ap.add_argument('--after', default=None, help='Slurm job id to wait for (afterok dependency)')
@@ -54,7 +54,7 @@ def main():
         return 1
     os.makedirs(MANIFEST_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, exist_ok=True)
-    manifest = os.path.join(MANIFEST_DIR, f'dimred_{"nd2" if args.nd2 else args.section}_{datetime.now():%Y%m%d_%H%M%S}.txt')
+    manifest = os.path.join(MANIFEST_DIR, f'dimred_{"nd2" if args.nd2 else args.section}_{datetime.now():%Y%m%d_%H%M%S_%f}.txt')
     with open(manifest, 'w') as f:
         f.write('\n'.join(datasets) + '\n')
     n = len(datasets)

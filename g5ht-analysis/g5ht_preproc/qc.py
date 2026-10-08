@@ -27,7 +27,7 @@ from .params import EXCL, FRAME_BAD  # noqa: E402
 from .voxels import primary_reason  # noqa: E402
 
 REASON_COLORS = ['#000000', '#3a3a3a', '#6b6b6b', '#e6194b', '#f58231', '#ffe119', '#911eb4',
-                 '#4363d8', '#42d4f4', '#f032e6', '#bfef45']
+                 '#4363d8', '#42d4f4', '#f032e6', '#bfef45', '#469990', '#9a6324', '#800000', '#808000']
 
 
 def _quiet():
@@ -68,6 +68,15 @@ def population_traces(r):
     finally:
         w.__exit__(None, None, None)
     return prim, pct
+
+
+def detrended_population(r, window_s: float = 90.0, pct: float = 20.0):
+    """Population trace minus its running-percentile trend (the slow-detrended variant dimred
+    uses for fast, behaviour-locked dynamics) -> (detrended (T,), trend (T,))."""
+    from .temporal import detrend_slow
+    prim, _ = population_traces(r)
+    ok = np.where(np.asarray(r.frame_ok, bool), prim, np.nan).astype(np.float32)
+    return detrend_slow(ok, float(r.fps), window_s, pct)
 
 
 # ------------------------------------------------------------------------- figures
@@ -166,6 +175,12 @@ def fig_population(r, behavior=None):
         ax[0].plot(t, pct, lw=1, alpha=0.7, label='dR/R0 (percentile baseline)')
     _mark_encounter(ax[0], r, t)
     _shade_bad(ax[0], t, r.frame_ok)
+    try:
+        det, trend = detrended_population(r)
+        ax[0].plot(t, trend, lw=1, c='k', ls=':', label='running 20th pct (90 s)')
+        ax[1].plot(t, det, lw=0.8, c='tab:green', label='dR/R0 minus running percentile (fast dynamics)')
+    except Exception as e:  # noqa: BLE001
+        print(f'[qc] detrended population failed: {type(e).__name__}: {e}')
     ax[0].set_ylabel('mean dR/R0 (valid voxels)')
     ax[0].legend(fontsize=8, loc='upper left')
     ax[1].plot(t, r.global_signal, lw=0.8, c='tab:purple', label='global corrected signal (normalized)')
@@ -212,9 +227,20 @@ def fig_encounter(r):
 
 def fig_voxel_maps(r):
     v = r.valid_mask
-    maps = {'R0 (primary, baseline GFP/RFP)': r.R0_pre if r.meta['baseline']['source'] == 'pre_encounter' else r.R0_pct,
-            'SNR (QC only)': r.snr_map, 'weight (1/noise^2)': r.weight, 'finite fraction': r.finite_frac,
-            'bad-sample fraction': r.bad_sample_frac, 'RFP excess noise': r.rfp_excess}
+    pre = r.meta['baseline']['source'] == 'pre_encounter'
+    maps = {'R0 (primary, baseline GFP/RFP)': r.R0_pre if pre else r.R0_pct}
+    has = getattr(r, 'has', lambda k: hasattr(r, k))
+    if has('R0_pre_voxel') and (r.meta.get('baseline') or {}).get('space') == 'local':
+        maps['R0 per voxel (before regional smoothing)'] = r.R0_pre_voxel if pre else r.R0_pct_voxel
+    if has('coherence_map'):
+        maps['local coherence (r with ring neighbours)'] = r.coherence_map
+    maps.update({'SNR (low-passed / residual variance)': r.snr_map, 'weight (1/noise^2)': r.weight,
+                 'finite fraction': r.finite_frac, 'bad-sample fraction (RFP flags)': r.bad_sample_frac,
+                 'RFP excess noise': r.rfp_excess})
+    if has('patch_bad_frac'):
+        maps['patch-flagged fraction (local misregistration)'] = r.patch_bad_frac
+    if has('nuisance_var_frac') and r.meta['params'].get('correction') == 'regress_local':
+        maps['nuisance variance fraction (regress_local)'] = r.nuisance_var_frac
     if r.meta['params']['correction'] == 'regress':
         maps['motion beta'] = r.beta_motion
     fig, ax = plt.subplots(len(maps), 1, figsize=(11, 2.4 * len(maps)))
@@ -247,7 +273,7 @@ def fig_traces(r, n=8, seed=0):
         z, y, x = idx[k]
         a.plot(t, r.dRR0[:, z, y, x], lw=0.5, c='0.6', label='dRR0')
         a.plot(t, r.dRR0_filtered[:, z, y, x], lw=1, c='tab:blue', label='dRR0_filtered')
-        bs = r.bad_sample[:, z, y, x]
+        bs = np.asarray(r.bad_sample[:, z, y, x]) > 0
         if bs.any():
             a.plot(t[bs], np.zeros(bs.sum()), 'rx', ms=3, label='RFP-flagged')
         _shade_bad(a, t, r.frame_ok)
@@ -260,19 +286,124 @@ def fig_traces(r, n=8, seed=0):
 
 
 def fig_kymograph(r):
+    """5-HT kymograph (z-MIP of dR/R0, D-V mean) over the body-angle kymograph from the NIR spline
+    (anterior at the top of both), with head curvature and registration quality below: posture-locked
+    stripes in the signal are visible as matching structure in the angle panel."""
     t = r.t_s
     with np.errstate(all='ignore'), warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        kymo = np.nanmean(r.zmip, axis=1)          # (T, W)
+        if getattr(r, 'has', lambda k: getattr(r, k, None) is not None)('kymo_ap_t'):
+            kymo = np.asarray(r.kymo_ap_t, float)   # (T, W) mean over valid voxels per A-P column
+            ylabel = 'kymograph: mean dRR0_filtered over valid voxels per A-P column'
+        else:
+            kymo = np.nanmean(r.zmip, axis=1)       # older outputs: z-MIP (biased up on noisy data)
+            ylabel = 'kymograph: z-MIP of dRR0_filtered, mean over D-V'
         lo, hi = np.nanpercentile(kymo, [2, 98]) if np.isfinite(kymo).any() else (0, 1)
-    fig, ax = plt.subplots(figsize=(13, 3.5))
+    ang = getattr(r, 'beh_posture_angles', None)
+    has_ang = ang is not None and np.ndim(ang) == 2
+    fig, axes = plt.subplots(3 if has_ang else 2, 1, figsize=(13, 9 if has_ang else 5.5), sharex=True,
+                             gridspec_kw={'height_ratios': [3, 2.2, 1.2] if has_ang else [3, 1.2]})
+    ax = axes[0]
     im = ax.imshow(kymo.T, aspect='auto', cmap='magma', vmin=lo, vmax=hi,
                    extent=[t[0], t[-1], kymo.shape[1], 0], interpolation='nearest')
     _mark_encounter(ax, r, t)
-    ax.set_xlabel('time (s)')
     ax.set_ylabel('A-P position (binned px)')
-    ax.set_title('kymograph: z-MIP of dRR0_filtered, mean over D-V')
+    pc = (r.meta.get('posture_coupling') or {}).get('all') or {}
+    ax.set_title(ylabel +
+                 (f"   |   posture coupling (median max-|r| per bin): {pc.get('median', float('nan')):.2f} "
+                  f"(null {pc.get('null_median', float('nan')):.2f})" if pc else ''))
     fig.colorbar(im, ax=ax, fraction=0.02, label='dR/R0')
+    if has_ang:
+        a = np.asarray(ang, float)
+        with np.errstate(all='ignore'):
+            a = a - np.nanmean(a, axis=1, keepdims=True)
+        lim = float(np.nanpercentile(np.abs(a), 98)) if np.isfinite(a).any() else 1.0
+        im2 = axes[1].imshow(a.T, aspect='auto', cmap='RdBu_r', vmin=-lim, vmax=lim,
+                             extent=[t[0], t[-1], a.shape[1], 0], interpolation='nearest')
+        _mark_encounter(axes[1], r, t)
+        axes[1].set_ylabel('spline segment (head → tail)')
+        axes[1].set_title('body angle along the spline (NIR), per volume', fontsize=10)
+        fig.colorbar(im2, ax=axes[1], fraction=0.02, label='angle − mean (rad)')
+    axb = axes[-1]
+    z = np.asarray(getattr(r, 'zncc_patch_mean_t', np.full(len(t), np.nan)), float)
+    if not np.isfinite(z).any():
+        z = np.nanmean(np.asarray(r.zncc_tz, float), 1)
+    axb.plot(t, z, lw=0.8, color='tab:green', label='mean patch ZNCC')
+    hc = getattr(r, 'beh_posture_head_curv', None)
+    if hc is not None:
+        ax2 = axb.twinx()
+        ax2.plot(t[:len(hc)], np.abs(np.asarray(hc, float)), lw=0.6, color='tab:purple', alpha=0.7, label='|head curvature| (rad)')
+        ax2.set_yticks([])
+        ax2.legend(fontsize=7, loc='upper right')
+    _mark_encounter(axb, r, t)
+    axb.legend(fontsize=7, loc='lower left')
+    axb.set_xlabel('time (s)')
+    fig.tight_layout()
+    return fig
+
+
+def fig_rfp_modes(r):
+    """Temporal modes of the whole-worm RFP (the shared registration / defocus artifact used as nuisance
+    regressors in 'regress_rfp_modes') and their per-voxel regression coefficients."""
+    M = np.asarray(r.rfp_mode_t, float)
+    L = np.asarray(r.rfp_mode_loading, float)          # (k, Z, H, W)
+    k = M.shape[1]
+    t = r.t_s
+    fig = plt.figure(figsize=(14, 2.2 * k + 1))
+    gs = fig.add_gridspec(k, 2, width_ratios=[3, 2])
+    v = r.valid_mask
+    for i in range(k):
+        a = fig.add_subplot(gs[i, 0])
+        a.plot(t, M[:, i], lw=0.7)
+        _mark_encounter(a, r, t)
+        _shade_bad(a, t, r.frame_ok)
+        a.set_ylabel(f'mode {i + 1}', fontsize=8)
+        b = fig.add_subplot(gs[i, 1])
+        with np.errstate(all='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            mm = np.nanmean(np.where(v, L[i], np.nan), axis=0)
+            lim = np.nanpercentile(np.abs(mm), 98) if np.isfinite(mm).any() else 1
+        b.imshow(mm, cmap='RdBu_r', vmin=-lim, vmax=lim, interpolation='nearest')
+        b.set_xticks([]); b.set_yticks([])
+        b.set_title(f'beta of mode {i + 1} (mean over z)', fontsize=8)
+    fig.suptitle('RFP temporal modes (high-passed relative RFP, whole worm): shared artifact regressors', fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def fig_null_region(r):
+    """Negative-control region (no release sites): its trace against registration quality and the
+    nerve-ring / population signal, pre and post encounter."""
+    t = r.t_s
+    nr = (r.meta.get('null_region') or {})
+    fig, ax = plt.subplots(3, 1, figsize=(13, 8), sharex=True)
+    x = np.asarray(r.null_region_t, float)
+    pop, _ = population_traces(r)
+    ax[0].plot(t, x, lw=1, color='tab:red', label=f"null region ({nr.get('null_roi', '?')} + anterior tissue), n={nr.get('n_valid')}")
+    ax[0].plot(t, pop, lw=0.8, color='0.4', alpha=0.7, label='population mean dR/R0')
+    _mark_encounter(ax[0], r, t)
+    _shade_bad(ax[0], t, r.frame_ok)
+    fl = nr.get('noise_floor') or {}
+    ax[0].set_title(f"null region: pre std {fl.get('std_pre') or float('nan'):.3f} vs floor {fl.get('floor_pre') or float('nan'):.3f}; "
+                    f"r(zncc) pre {fl.get('r_zncc_pre') or float('nan'):+.2f}, post {fl.get('r_zncc_post') or float('nan'):+.2f}", fontsize=10)
+    ax[0].set_ylabel('dR/R0')
+    ax[0].legend(fontsize=8, loc='upper left')
+    z = np.asarray(getattr(r, 'zncc_patch_mean_t', np.full(len(t), np.nan)), float)
+    if not np.isfinite(z).any():
+        z = np.nanmean(np.asarray(r.zncc_tz, float), 1)
+    ax[1].plot(t, z, lw=0.8, color='tab:green', label='mean patch ZNCC (registration quality)')
+    ax[1].plot(t, r.global_rfp / np.nanmedian(r.global_rfp) * np.nanmedian(z), lw=0.6, color='tab:red', alpha=0.6, label='global RFP (scaled)')
+    _mark_encounter(ax[1], r, t)
+    ax[1].legend(fontsize=8, loc='lower left')
+    sc = r.meta.get('scatter_test') or {}
+    ax[2].axis('off')
+    txt = [f"scatter test (post - pre GFP): annulus {sc.get('annulus_dGFP')!s:.6} counts vs inside null region {sc.get('null_region_dGFP')!s:.6} counts "
+           f"(ratio {sc.get('ratio_annulus_over_tissue')!s:.5})" if sc.get('annulus_dGFP') is not None else f"scatter test: {sc.get('reason')}",
+           'A ratio near 1 means the null region rises with the off-worm haze (optical spread); near 0 means tissue-specific.',
+           f"noise floor = sqrt(mean sigma_in-band^2 / n_eff), n_eff = {fl.get('n_eff')} (independent-noise approximation)"]
+    ax[2].text(0, 0.9, '\n'.join(txt), va='top', fontsize=9)
+    ax[-1].set_xlabel('time (s)')
+    fig.tight_layout()
     return fig
 
 
@@ -289,8 +420,20 @@ def qc_checks(r) -> list:
     nb, T = m['frames']['n_bad'], len(r.t_s)
     add(nb <= 0.1 * T, f'{nb}/{T} bad frames ({100 * nb / T:.1f}%)')
     enc = m['encounter']
-    add(enc['source'] == 'manual', f"encounter = {enc['frame']} (source: {enc['source']})")
-    add(m['baseline']['source'] == 'pre_encounter',
+    control = (m.get('baseline') or {}).get('dataset_kind') == 'gfp_control'
+    if control:
+        out.append(('INFO', f"GFP control (no sensor): baseline = {m['baseline']['source']} (percentile {m['baseline'].get('percentile')}, "
+                            f"{m['baseline'].get('space')}); encounter ignored"))
+        try:
+            prim, _ = population_traces(r)
+            q1, q50, q99 = np.nanpercentile(prim[np.asarray(r.frame_ok, bool)], [1, 50, 99])
+            add(abs(q50) < 0.05 and abs(q1) < 0.3 and abs(q99) < 0.3,
+                f'control population dR/R0: median {q50:+.3f}, 1st/99th pct {q1:+.2f}/{q99:+.2f} (must sit at 0)')
+        except Exception as e:  # noqa: BLE001
+            print(f'[qc] control check failed: {e}')
+    else:
+        add(enc['source'] == 'manual', f"encounter = {enc['frame']} (source: {enc['source']})")
+    add(control or m['baseline']['source'] == 'pre_encounter',
         f"baseline = {m['baseline']['source']} {m['baseline'].get('window') or ''} {m['baseline'].get('reason', '')}")
     with np.errstate(all='ignore'):
         v = r.valid_mask
@@ -300,9 +443,73 @@ def qc_checks(r) -> list:
     if bl.get('ok'):
         out.append(('INFO', f"RFP bleaching {bl['loss_pct']:.0f}% over the recording (tau {bl['tau_s']:.0f}s)"))
     with np.errstate(all='ignore'):
-        out.append(('INFO', f'median SNR (valid, QC only) = {np.nanmedian(r.snr_map[v]):.2f}'))
+        out.append(('INFO', f'median SNR (valid) = {np.nanmedian(r.snr_map[v]):.2f}; '
+                            f'median local coherence = {np.nanmedian(r.coherence_map[v]):.2f}'
+                    if getattr(r, 'has', lambda k: hasattr(r, k))('coherence_map') else
+                    f'median SNR (valid) = {np.nanmedian(r.snr_map[v]):.2f}'))
+    ex = m['mask']['excluded_by_reason']
+    sig_ex = {k: ex.get(k, 0) for k in ('low_baseline', 'incoherent', 'low_snr')}
+    out.append(('INFO', 'signal-based exclusions: ' + ', '.join(f'{k} {n}' for k, n in sig_ex.items())))
+    # a few ill-conditioned voxels must not carry the variance (regional baseline guards this)
+    try:
+        with np.errstate(all='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            X = r.dRR0_filtered[r.frame_ok][:, v]
+            var = np.nanvar(X, axis=0)
+            var = var[np.isfinite(var)]
+            if var.size > 1000:
+                top = np.sort(var)[-max(1, var.size // 1000):].sum() / var.sum()
+                add(top < 0.05, f'top 0.1% of voxels carry {100 * top:.1f}% of dR/R0 variance')
+    except Exception as e:  # noqa: BLE001
+        print(f'[qc] variance-share check failed: {type(e).__name__}: {e}')
+    nf = m['frames'].get('n_invalid_frac')
+    if nf:
+        out.append(('INFO', f'{nf} frames dropped for > {100 * m["params"].get("max_invalid_frac_t", 0.2):.0f}% invalid samples'))
+    st = int(((np.asarray(r.bad_reason_t) & FRAME_BAD.get('startup', 0)) > 0).sum())
+    if st:
+        out.append(('INFO', f'{st} startup frames dropped (first {m["params"].get("skip_start_s", 0):g} s + early outliers)'))
+    pb = m.get('patches') or {}
+    if pb.get('n'):
+        with np.errstate(all='ignore'):
+            out.append(('INFO', f"local registration QC: {pb['n']} patches, floor {pb.get('floor')}; "
+                                f"median patch-flagged fraction (valid) = {np.nanmedian(r.patch_bad_frac[v]):.3f}"))
+    nr = m.get('null_region') or {}
+    fl = nr.get('noise_floor') or {}
+    if nr.get('reason') == 'ok' and fl.get('std_pre') is not None and fl.get('floor_pre'):
+        ok_std = fl['std_pre'] <= 1.5 * fl['floor_pre']
+        ok_r = fl.get('r_zncc_pre') is None or abs(fl['r_zncc_pre']) < 0.3
+        add(ok_std and ok_r, f"null region ({nr.get('null_roi')}) pre-encounter: std {fl['std_pre']:.3f} vs noise floor "
+                             f"{fl['floor_pre']:.3f} (x{fl['std_pre'] / fl['floor_pre']:.1f}); r(zncc) = {fl.get('r_zncc_pre') or float('nan'):+.2f}"
+                             + (f"; {100 * nr['patch_flag_frac_pre']:.0f}% of its pre-encounter samples patch-flagged"
+                                if nr.get('patch_flag_frac_pre') is not None else ''))
+    else:
+        out.append(('WARN', f"null region check skipped: {nr.get('reason')}"))
+    pcp = (m.get('posture_coupling') or {})
+    if pcp.get('all'):
+        a_ = pcp['all']
+        msg = f"posture coupling of the A-P pattern: median max-|r| {a_['median']:.2f} (null {a_['null_median']:.2f}), " \
+              f"90th pct {a_['p90']:.2f}; variance explained by posture (held-out) {100 * (a_.get('frac_variance') or 0):.0f}%"
+        for w in ('pre', 'post'):
+            if pcp.get(w):
+                msg += f"; {w} {pcp[w]['median']:.2f}"
+        out.append(('INFO', msg))
+    rm = m.get('rfp_modes')
+    if rm:
+        out.append(('INFO', f"regress_rfp_modes: {rm['k']} RFP temporal modes regressed out per voxel"))
+    sc = m.get('scatter_test') or {}
+    if sc.get('ratio_annulus_over_tissue') is not None:
+        out.append(('INFO', f"scatter test: post-pre GFP change in the off-worm annulus is {sc['ratio_annulus_over_tissue']:.2f}x "
+                            f"the change inside the null region ({sc['annulus_dGFP']:.2f} vs {sc['null_region_dGFP']:.2f} counts)"))
     for w in enc.get('warnings', []):
         out.append(('WARN', w))
+    try:
+        from .annotations import all_encounter_labels
+        labels = all_encounter_labels(r.out_dir)
+        if len(set(labels.values())) > 1:
+            out.append(('WARN', 'encounter labels disagree: ' + ', '.join(f'{k}={v}' for k, v in labels.items()) +
+                        f"; output uses {enc['frame']} ({enc['source']})"))
+    except Exception as e:  # noqa: BLE001
+        print(f'[qc] encounter-label check failed: {type(e).__name__}: {e}')
     return out
 
 
@@ -318,7 +525,9 @@ def summary_dict(r) -> dict:
         'bad_zplanes': m['frames']['bad_z'],
         'encounter': m['encounter'], 'encounter_suggestion': m['encounter_suggestion'],
         'baseline': m['baseline'], 'correction': m['params']['correction'], 'bleach': m['params']['bleach'],
-        'noise_model': m['noise_model'],
+        'noise_model': m['noise_model'], 'null_region': m.get('null_region'), 'scatter_test': m.get('scatter_test'),
+        'patches': m.get('patches'), 'posture_coupling': m.get('posture_coupling'), 'rfp_modes': m.get('rfp_modes'),
+        'dataset_kind': (m.get('baseline') or {}).get('dataset_kind'),
         'population_dRR0_range': [float(np.nanpercentile(prim, 1)), float(np.nanpercentile(prim, 99))]
         if np.isfinite(prim).any() else None,
         'qc': [f'[{s}] {msg}' for s, msg in qc_checks(r)],
@@ -342,7 +551,12 @@ FIGURES = [
     ('noise', 'Noise model', 'Expression-dependent noise fit (var = a + b F) and the noise floor.'),
     ('voxel_maps', 'Voxel QC maps', 'Per-voxel maps (z-averaged).'),
     ('traces', 'Example voxels', 'Voxels spanning low to high expression; grey = unfiltered, blue = analysis-ready.'),
-    ('kymograph', 'Kymograph', 'Space-time view of the analysis-ready signal.'),
+    ('kymograph', 'Kymograph and posture', 'Space-time view of the analysis-ready signal over the body-angle kymograph '
+                                           'from the NIR spline; stripes shared by both are posture-locked.'),
+    ('rfp_modes', 'RFP artifact modes', 'Temporal modes of the static RFP channel regressed out of every voxel '
+                                        '(regress_rfp_modes) and their coefficient maps.'),
+    ('null_region', 'Negative-control region', 'Anterior of the metacorpus there are no release sites: its dR/R0 must sit at the '
+                                               'noise floor before the encounter and must not track registration quality.'),
 ]
 
 
@@ -352,9 +566,13 @@ def make_report(r, out_dir: str, behavior=None) -> str:
     makers = {'population': lambda: fig_population(r, behavior), 'encounter': lambda: fig_encounter(r),
               'frames': lambda: fig_frames(r), 'mask': lambda: fig_mask(r), 'noise': lambda: fig_noise(r),
               'voxel_maps': lambda: fig_voxel_maps(r), 'traces': lambda: fig_traces(r),
-              'kymograph': lambda: fig_kymograph(r)}
+              'kymograph': lambda: fig_kymograph(r), 'null_region': lambda: fig_null_region(r),
+              'rfp_modes': lambda: fig_rfp_modes(r)}
     imgs = {}
+    has = getattr(r, 'has', lambda k: getattr(r, k, None) is not None)
     for key, _, _ in FIGURES:
+        if key == 'rfp_modes' and not has('rfp_mode_t'):
+            continue
         try:
             imgs[key] = _png(makers[key](), os.path.join(d, f'{key}.png'))
         except Exception as e:  # noqa: BLE001

@@ -97,3 +97,51 @@ def aligned_time(pp) -> np.ndarray:
     t = np.asarray(pp.t_s, float)
     f = getattr(pp, 'encounter_frame', None)
     return t - t[int(f)] if f is not None else t
+
+
+def roi_masks(out_dir: str, shape_zhw, bin_hw: int, min_frac: float = 0.5):
+    """Hand-drawn anatomical ROIs (<OUT_DIR>/roi.tif, labelme polygons in fixed-frame space) as
+    {name: (Z, H, W) bool} on the binned grid, plus the native label volume and names.
+    Returns ({}, None, []) when there is no roi.tif."""
+    import os
+    import sys
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    if not os.path.exists(os.path.join(out_dir, 'roi.tif')):
+        return {}, None, []
+    from behavior.analysis import load_roi
+    roi, names = load_roi(out_dir)
+    Z = shape_zhw[0]
+    roi = np.asarray(roi)[:Z]
+    masks = {nm: downsample_roi(roi == i + 1, bin_hw, shape_zhw, min_frac) for i, nm in enumerate(names)}
+    return masks, roi, list(names)
+
+
+def null_region_mask(out_dir: str, shape_zhw, bin_hw: int, tissue_binned: np.ndarray,
+                     null_roi: str = 'procorpus', ref_roi: str = 'metacorpus'):
+    """Negative-control region: voxels where no 5-HT release site exists (the user's anatomy:
+    nothing anterior of the metacorpus). = ``null_roi`` ∪ tissue on the anterior side of the
+    ``ref_roi``'s edge, where "anterior" is the side of the null ROI's centroid.
+
+    Returns:
+        (mask (Z, H, W) bool or None, info dict with 'reason' / extents)
+    """
+    masks, roi, names = roi_masks(out_dir, shape_zhw, bin_hw)
+    if null_roi not in masks or ref_roi not in masks:
+        return None, {'reason': 'no roi.tif' if not masks else f'missing ROI {null_roi!r} or {ref_roi!r}',
+                      'available': names}
+    null_nat = roi == names.index(null_roi) + 1
+    ref_nat = roi == names.index(ref_roi) + 1
+    xs_null = np.flatnonzero(null_nat.any((0, 1)))
+    xs_ref = np.flatnonzero(ref_nat.any((0, 1)))
+    if xs_null.size == 0 or xs_ref.size == 0:
+        return None, {'reason': 'empty ROI'}
+    anterior_is_low_x = xs_null.mean() < xs_ref.mean()
+    edge_native = int(xs_ref.min()) if anterior_is_low_x else int(xs_ref.max())
+    Z, Hb, Wb = shape_zhw
+    xb = np.arange(Wb) * bin_hw + bin_hw / 2.0
+    ant = (xb < edge_native) if anterior_is_low_x else (xb > edge_native)
+    mask = masks[null_roi] | (np.asarray(tissue_binned, bool) & ant[None, None, :])
+    return mask, {'reason': 'ok', 'null_roi': null_roi, 'ref_roi': ref_roi, 'anterior_is_low_x': bool(anterior_is_low_x),
+                  'edge_native_x': edge_native, 'n_voxels': int(mask.sum())}

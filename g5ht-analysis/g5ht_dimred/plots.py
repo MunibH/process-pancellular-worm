@@ -167,7 +167,7 @@ def fig_gallery(d, dec, comps=None, reliability=None, flags=None, behavior: str 
             ax = fig.add_subplot(gs[r, 0])
             tc = _tc(dec.temporal[:, i])
             ax.plot(d.t_s, tc, lw=0.7, color='tab:blue')
-            if behavior and behavior in d.behavior:
+            if behavior and behavior in d.behavior and np.ndim(d.behavior[behavior]) == 1:
                 b = d.behavior[behavior]
                 ax2 = ax.twinx()
                 ax2.plot(d.t_s[:len(b)], b, lw=0.6, color='tab:orange', alpha=0.6)
@@ -290,9 +290,11 @@ def fig_r2_map(d, r2_vox, title='bi-CV R² per voxel'):
 
 def fig_state_space(d, dec, comps=(0, 1, 2)):
     t = d.t_s - (d.t_s[d.encounter_frame] if d.encounter_frame is not None else 0)
+    comps = tuple(c for c in comps if c < dec.k)
     X = np.real(dec.temporal[:, list(comps)])
     ok = d.fit_rows
     fig, ax = plt.subplots(1, 2, figsize=(11, 4.5))
+    sc = None
     for a, (i, j) in zip(ax, ((0, 1), (0, 2))):
         if X.shape[1] <= j:
             a.axis('off')
@@ -300,7 +302,8 @@ def fig_state_space(d, dec, comps=(0, 1, 2)):
         sc = a.scatter(X[ok, i], X[ok, j], c=t[ok], s=3, cmap='coolwarm')
         a.plot(X[ok, i], X[ok, j], lw=0.2, color='0.6')
         a.set(xlabel=dec.labels[comps[i]], ylabel=dec.labels[comps[j]])
-    plt.colorbar(sc, ax=ax, label='s from encounter')
+    if sc is not None:
+        plt.colorbar(sc, ax=ax, label='s from encounter')
     fig.suptitle('state-space trajectory')
     return fig
 
@@ -471,5 +474,192 @@ def fig_roi_profiles(profiles: dict):
         a.set_xticks(range(P.shape[1]), [c[:12] for c in P.columns], rotation=45, ha='right', fontsize=7)
         a.set_yticks(range(P.shape[0]), P.index, fontsize=7)
         a.set_title(f'{name}: ROI loading')
+    fig.tight_layout()
+    return fig
+
+
+# ======================================================================== new diagnostics
+def fig_scale_sweep(sweep: dict):
+    """Reproducibility vs spatial smoothing scale (the basis of the chosen sigma)."""
+    fig, ax = plt.subplots(1, 3, figsize=(14, 3.6))
+    sg = np.asarray(sweep['sigma_um'], float)
+    ax[0].plot(sg, sweep['split_half_r_top'], 'o-', label='mean split-half |r| (top PCs)')
+    ax[0].plot(sg, sweep['parcel_ari'], 's--', label='parcel split-half ARI (K=25)')
+    ax[0].axvline(sweep['chosen_sigma_um'], color='firebrick', lw=0.8, label=f"chosen {sweep['chosen_sigma_um']:g} um")
+    ax[0].set(xlabel='Gaussian sigma (um)', ylabel='reproducibility', ylim=(0, 1.02))
+    ax[0].legend(fontsize=7)
+    ax[1].plot(sg, sweep['shared_frac'], 'o-', color='tab:green')
+    ax[1].set(xlabel='Gaussian sigma (um)', ylabel='SVCA shared variance fraction', ylim=(0, 1))
+    ax[2].semilogy(sg, sweep['n_voxels'], 'o-', color='0.3')
+    for x, pl in zip(sg, sweep['pool']):
+        ax[2].annotate(f'pool {tuple(pl)}', (x, sweep['n_voxels'][list(sg).index(x)]), fontsize=7, textcoords='offset points', xytext=(3, 3))
+    ax[2].set(xlabel='Gaussian sigma (um)', ylabel='voxels after pooling')
+    fig.suptitle('Spatial-scale sweep: ' + sweep.get('rule', ''), fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def fig_coding(d, dec, behaviors=('speed', 'pumping')):
+    """Coding directions: time course with behaviour, top/side maps, statistics; plus the
+    peri-encounter population PSTH with the three windows shaded."""
+    x = dec.extras
+    S = dec.spatial(d)
+    k = dec.k
+    fig = plt.figure(figsize=(20, 2.7 * k + 3.2))
+    gs = fig.add_gridspec(k + 1, 5, width_ratios=[3.2, 2.1, 2.1, 2.1, 1.4], hspace=0.5, wspace=0.3,
+                          height_ratios=[1] * k + [1.1])
+    wf = x['window_frames']
+    colors = {'baseline': 'tab:green', 'pre': 'tab:blue', 'post_onset': 'tab:orange'}
+    for i in range(k):
+        ax = fig.add_subplot(gs[i, 0])
+        ax.plot(d.t_s, dec.temporal[:, i], lw=0.8, color='k')
+        for nm, (a, b, n) in wf.items():
+            ax.axvspan(d.t_s[a], d.t_s[min(b, d.T - 1)], color=colors.get(nm, '0.5'), alpha=0.15, lw=0)
+        _mark_time(ax, d)
+        ax.set_ylabel(dec.labels[i], fontsize=8)
+        ax2 = ax.twinx()
+        for nm, c in zip(behaviors, ('tab:orange', 'tab:purple')):
+            if nm in d.behavior and np.ndim(d.behavior[nm]) == 1:
+                b = np.asarray(d.behavior[nm], float)
+                bb = (b - np.nanmean(b)) / (np.nanstd(b) + 1e-9)
+                ax2.plot(d.t_s[:len(bb)], bb, lw=0.5, color=c, alpha=0.5, label=nm)
+        ax2.set_yticks([])
+        if i == 0:
+            ax2.legend(fontsize=7, loc='upper right')
+        if i == k - 1:
+            ax.set_xlabel('time (s)')
+        vals = x['diff_dRR0'][i]
+        fin = np.abs(vals[np.isfinite(vals)])
+        vlim = float(np.percentile(fin, 99)) if fin.size else 1
+        show_map(fig.add_subplot(gs[i, 1]), d, vals, 0, vlim, title='mean difference, top (dR/R0)' if i == 0 else None)
+        show_map(fig.add_subplot(gs[i, 2]), d, vals, 1, vlim, title='side' if i == 0 else None)
+        z = np.asarray(dec.spatial_scaled[i]) * np.sqrt(d.V)       # unit direction -> z-like per voxel
+        show_map(fig.add_subplot(gs[i, 3]), d, z, 0, float(np.nanpercentile(np.abs(z), 99)),
+                 title='direction (unit, top)' if i == 0 else None)
+        axt = fig.add_subplot(gs[i, 4])
+        axt.axis('off')
+        lines = [f"norm {x['norm'][i]:.1f} (SNR units)", f"mean |z| {x['mean_abs_z'][i]:.2f}",
+                 f"split-half r {x['split_half_r'][i]:.2f}", f"p(null) {x['p_null'][i]:.3f}",
+                 f"null 95% norm {x['null_norm95'][i]:.1f}", f"ve {100 * dec.ve_solo[i]:.1f}%"]
+        if i == 1:
+            lines.append(f"angle to pre {x['angle_deg']:.0f} deg")
+        axt.text(0, 1, '\n'.join(lines), va='top', fontsize=8)
+    ax = fig.add_subplot(gs[k, :])
+    fr = x['psth_frames']
+    t_rel = d.t_s[fr] - d.t_s[d.encounter_frame]
+    ax.plot(t_rel, x['psth_dRR0'], lw=1, color='k', label='population mean dR/R0')
+    for nm, (a, b, n) in wf.items():
+        ax.axvspan(d.t_s[a] - d.t_s[d.encounter_frame], d.t_s[min(b, d.T - 1)] - d.t_s[d.encounter_frame],
+                   color=colors.get(nm, '0.5'), alpha=0.2, lw=0, label=f'{nm} ({n} frames)')
+    ax.axvline(0, color='k', lw=1)
+    ax.set(xlabel='time from encounter (s)', ylabel='dR/R0', title='peri-encounter population signal and coding windows')
+    ax.legend(fontsize=8, loc='upper left')
+    fig.suptitle('Encounter coding directions: per-voxel mean differences between windows (noise-scaled), '
+                 'projected on the whole recording', fontsize=10)
+    return fig
+
+
+def fig_global_residual(d, glob, resid_summary: dict = None, behaviors=('speed', 'pumping')):
+    """Global (population) trace against behaviour, and what the residual decompositions explain."""
+    fig, ax = plt.subplots(2, 1, figsize=(14, 6), gridspec_kw={'height_ratios': [2, 1]})
+    g = glob.extras['trace_dRR0']
+    ax[0].plot(d.t_s, g, lw=1, color='k', label='global signal (weighted mean dR/R0)')
+    _mark_time(ax[0], d)
+    ax2 = ax[0].twinx()
+    for nm, c in zip(behaviors, ('tab:orange', 'tab:purple')):
+        if nm in d.behavior and np.ndim(d.behavior[nm]) == 1:
+            b = np.asarray(d.behavior[nm], float)
+            ok = np.isfinite(b[:d.T]) & np.isfinite(g[:len(b)])
+            r = np.corrcoef(b[:d.T][ok], g[:len(b)][ok])[0, 1] if ok.sum() > 10 else np.nan
+            bb = (b - np.nanmean(b)) / (np.nanstd(b) + 1e-9)
+            ax2.plot(d.t_s[:len(bb)], bb, lw=0.6, color=c, alpha=0.6, label=f'{nm} (r={r:+.2f})')
+    ax2.set_yticks([])
+    ax2.legend(fontsize=8, loc='upper right')
+    ax[0].legend(fontsize=8, loc='upper left')
+    ax[0].set(ylabel='dR/R0', title=f"global component explains {100 * glob.ve_total:.1f}% of the scaled variance")
+    if resid_summary:
+        names = list(resid_summary)
+        vals = [resid_summary[n] for n in names]
+        ax[1].bar(names, vals, color='tab:gray')
+        ax[1].set(ylabel='VE of residual', title='variance of the residual (after removing the global signal) explained by each method')
+    else:
+        ax[1].axis('off')
+    fig.tight_layout()
+    return fig
+
+
+def fig_snr_coherence(inputs: dict, d=None):
+    """Distributions and maps of the preprocessing SNR and local-coherence maps for the voxels that
+    enter dimred (after the preprocess mask), with the kept fraction."""
+    vq = inputs.get('voxel_qc_maps') or {}
+    valid = np.asarray(inputs['valid'], bool)
+    keys = [k for k in ('snr_map', 'coherence', 'patch_bad_frac', 'nuisance_var_frac') if k in vq]
+    if d is not None and 'posture_r' in (d.voxel_qc or {}):
+        vq = dict(vq)
+        full = np.full(valid.shape, np.nan, np.float32)
+        full[tuple(d.zyx.T)] = d.voxel_qc['posture_r'] if d.pool == (1, 1, 1) else np.nan
+        if d.pool == (1, 1, 1):
+            vq['posture_r'] = full
+            keys.append('posture_r')
+    fig, ax = plt.subplots(2, max(1, len(keys)), figsize=(6 * max(1, len(keys)), 6.5), squeeze=False)
+    for j, k in enumerate(keys):
+        m = np.asarray(vq[k], np.float32)
+        vals = m[valid]
+        vals = vals[np.isfinite(vals)]
+        ax[0, j].hist(np.clip(vals, np.nanpercentile(vals, 0.5), np.nanpercentile(vals, 99.5)), 80, color='0.4')
+        ax[0, j].set(title=f'{k}: median {np.median(vals):.2f} (valid voxels)', xlabel=k)
+        if k == 'snr_map':
+            ax[0, j].axvline(0.47, color='r', ls='--', lw=0.8, label='white-noise floor ~0.47')
+            ax[0, j].legend(fontsize=7)
+        w = _q()
+        try:
+            mm = np.nanmean(np.where(valid, m, np.nan), axis=0)
+        finally:
+            w.__exit__(None, None, None)
+        lo, hi = np.nanpercentile(mm, [2, 98]) if np.isfinite(mm).any() else (0, 1)
+        im = ax[1, j].imshow(mm, cmap='viridis', vmin=lo, vmax=hi, interpolation='nearest')
+        ax[1, j].set_title(f'{k} (mean over z)', fontsize=9)
+        ax[1, j].set_xticks([])
+        ax[1, j].set_yticks([])
+        plt.colorbar(im, ax=ax[1, j], fraction=0.03)
+    if not keys:
+        ax[0, 0].text(0.5, 0.5, 'no snr_map / coherence_map in this preprocess output', ha='center')
+    n_valid = int(valid.sum())
+    fig.suptitle(f'{n_valid} valid voxels enter dimred' + (f'; {d.V} after smoothing/pooling' if d is not None else ''), fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def fig_nmf_overview(d, nmf, sweep: dict = None):
+    """Every NMF map (top view, own colour scale), their activations, and the K selection."""
+    k = nmf.k
+    S = nmf.spatial(d)
+    ncol = min(6, k)
+    nrow = int(np.ceil(k / ncol))
+    fig = plt.figure(figsize=(3.2 * ncol + 4, 2.4 * nrow + 4.5))
+    gs = fig.add_gridspec(nrow + 1, ncol + 1, width_ratios=[1] * ncol + [1.4], height_ratios=[1] * nrow + [1.4])
+    cmap = plt.get_cmap('tab20')
+    for i in range(k):
+        a = fig.add_subplot(gs[i // ncol, i % ncol])
+        show_map(a, d, S[i], 0, float(np.nanpercentile(S[i], 99.5)) or 1.0, cmap='magma', signed=False,
+                 title=f'{nmf.labels[i]} (ve {100 * nmf.ve_solo[i]:.1f}%)')
+        for sp in a.spines.values():
+            sp.set_edgecolor(cmap(i % 20))
+            sp.set_linewidth(2)
+    a = fig.add_subplot(gs[:nrow, ncol])
+    if sweep:
+        a.plot(sweep['ks'], sweep['split_half_r'], 'o-')
+        a.axhline(sweep.get('min_r', 0.7), color='0.5', ls=':')
+        a.axvline(nmf.k, color='firebrick', lw=0.8)
+        a.set(xlabel='K', ylabel='mean split-half |r|', title='K by reproducibility', ylim=(0, 1.02))
+    else:
+        a.axis('off')
+    a = fig.add_subplot(gs[nrow, :])
+    X = nmf.temporal
+    for i in range(k):
+        a.plot(d.t_s, X[:, i], lw=0.8, color=cmap(i % 20), label=nmf.labels[i])
+    _mark_time(a, d)
+    a.set(xlabel='time (s)', ylabel='activation (>= 0)', title='NMF time courses (colour = map frame)')
+    a.legend(fontsize=7, ncol=min(k, 6), loc='upper right')
     fig.tight_layout()
     return fig

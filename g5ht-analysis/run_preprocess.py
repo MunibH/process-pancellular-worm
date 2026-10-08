@@ -21,6 +21,7 @@ Examples:
     uv run --no-sync python run_preprocess.py --datasets-file ../g5ht-pipeline/datasets.txt --section PREPROCESS
 """
 import argparse
+import os
 import sys
 import traceback
 
@@ -39,6 +40,7 @@ def _parse_args():
     p.add_argument('--section', default='PREPROCESS', help='section of --datasets-file')
     p.add_argument('--stages', default='extract,signal', help="comma list of 'extract','signal'")
     p.add_argument('--reg-type', default=None, help="registered zarr basename (default registered_finetuned)")
+    p.add_argument('--tag', default=None, help="output folder suffix: preprocess_<tag>/ (env G5HT_TAG); use with --reg-type")
     p.add_argument('--set', nargs='*', default=[], metavar='KEY=VALUE', help='parameter overrides')
     p.add_argument('--save-params', action='store_true',
                    help='persist the overrides into <OUT_DIR>/preprocess/params.json')
@@ -72,6 +74,8 @@ def _run_one(target, args, overrides):
 
 def main():
     args = _parse_args()
+    if getattr(args, 'tag', None):
+        os.environ['G5HT_TAG'] = args.tag
     overrides = parse_overrides(args.set)
     if args.reg_type:
         overrides['reg_type'] = args.reg_type

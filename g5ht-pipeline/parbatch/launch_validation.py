@@ -23,15 +23,19 @@ Run from the g5ht-pipeline directory on a Slurm login node:
     # Throttle to at most 4 jobs running simultaneously:
     uv run --no-sync python parbatch/launch_validation.py --max-concurrent 4
 
-    # Override walltime (default: 1 hour per dataset):
+    # Override walltime:
     uv run --no-sync python parbatch/launch_validation.py --time 4:00:00
+
+    # Only make the full-length registered_*.mp4 / registered_*_overlay.mp4 movies
+    # (no metrics/figures; written to the same <dataset>/validation/ subfolders):
+    uv run --no-sync python parbatch/launch_validation.py --movies-only
 
 Defaults:
   * section   : VALIDATE_REGISTRATION
   * partition : ou_bcs_normal,mit_normal
-  * time      : 1:00:00  (per dataset)
-  * cpus      : 8
-  * mem       : 10G
+  * time      : 2:00:00  (per dataset; 1:00:00 with --movies-only)
+  * cpus      : 32       (parallel volume readers for the full-length registration pass)
+  * mem       : 32G      (16G with --movies-only)
   * gpus      : none  (validation is CPU-only)
 """
 
@@ -73,12 +77,14 @@ def main():
                         help='Throttle simultaneously running array tasks (0 = no limit).')
     parser.add_argument('--partition', default='ou_bcs_normal,mit_normal',
                         help='Slurm partition (default: ou_bcs_normal,mit_normal).')
-    parser.add_argument('--time', default='1:00:00',
-                        help='Walltime per task in HH:MM:SS (default: 1:00:00).')
-    parser.add_argument('--cpus', type=int, default=8,
-                        help='CPUs per task (default: 8).')
-    parser.add_argument('--mem', default='10G',
-                        help='Memory per task (default: 10G).')
+    parser.add_argument('--time', default=None,
+                        help='Walltime per task in HH:MM:SS (default: 2:00:00; 1:00:00 with --movies-only).')
+    parser.add_argument('--cpus', type=int, default=None,
+                        help='CPUs per task = parallel volume readers (default: 32).')
+    parser.add_argument('--mem', default=None,
+                        help='Memory per task (default: 32G; 16G with --movies-only).')
+    parser.add_argument('--movies-only', action='store_true',
+                        help='Only write the full-length registered_*.mp4 and registered_*_overlay.mp4 movies.')
     parser.add_argument('--stack-length', type=int, default=41,
                         help='Number of z-slices per volume passed to the validator (default: 41).')
     parser.add_argument('--noise-path',
@@ -87,6 +93,11 @@ def main():
     parser.add_argument('--dry-run', action='store_true',
                         help='Write the manifest and print the sbatch command without submitting.')
     args = parser.parse_args()
+
+    mode = 'movies' if args.movies_only else 'validation'
+    args.time = args.time or ('1:00:00' if args.movies_only else '2:00:00')
+    args.cpus = args.cpus or 32
+    args.mem = args.mem or ('16G' if args.movies_only else '32G')
 
     section = args.section
     datasets = parse_section(args.datasets, section)
@@ -99,7 +110,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True)
 
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    manifest = os.path.join(MANIFEST_DIR, f'validation_{section}_{ts}.txt')
+    manifest = os.path.join(MANIFEST_DIR, f'{mode}_{section}_{ts}.txt')
     with open(manifest, 'w') as f:
         f.write('\n'.join(datasets) + '\n')
 
@@ -108,7 +119,7 @@ def main():
     if args.max_concurrent and args.max_concurrent > 0:
         array += f'%{args.max_concurrent}'
 
-    print(f"Section '{section}': {n} dataset(s)")
+    print(f"Mode: {mode}   Section '{section}': {n} dataset(s)")
     for i, d in enumerate(datasets):
         print(f'  [{i}] {d}')
     print(f'\nManifest: {manifest}')
@@ -118,11 +129,12 @@ def main():
         f'PIPELINE_DIR={PIPELINE_DIR}',
         f'STACK_LENGTH={args.stack_length}',
         f'NOISE_PATH={args.noise_path}',
+        f'MOVIES_ONLY={int(args.movies_only)}',
     ]
 
     cmd = [
         'sbatch',
-        '--job-name=g5ht_validate',
+        '--job-name=' + ('g5ht_movies' if args.movies_only else 'g5ht_validate'),
         f'--array={array}',
         f'--partition={args.partition}',
         f'--time={args.time}',

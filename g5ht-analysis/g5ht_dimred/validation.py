@@ -112,8 +112,8 @@ def svca(d: DimRedData, n_comp: int = 40, epoch: Optional[str] = None, n_folds: 
 
 # ======================================================================== shuffle null / parallel analysis
 def shuffle_null(d: DimRedData, k: int = 40, n_shuffles: int = 20, weighting: Optional[str] = None,
-                 seed: int = 0) -> dict:
-    """Parallel analysis against a circular-shift null.
+                 seed: int = 0, rows=None) -> dict:
+    """Parallel analysis against a circular-shift null (optionally on a subset of fit rows).
 
     Data are epoch-centered and every voxel is circularly shifted *within each epoch* by its own
     random offset: each voxel keeps its spectrum and variance, cross-voxel covariance is destroyed.
@@ -122,8 +122,9 @@ def shuffle_null(d: DimRedData, k: int = 40, n_shuffles: int = 20, weighting: Op
     the null's 95th percentile at the same index; the reported rank is the leading significant run.
     """
     rng = np.random.default_rng(seed)
-    M, idx, w = d.design(None, weighting, center='epoch')
+    M, idx, w = d.design(rows, weighting, center='epoch')
     n, V = M.shape
+    k = int(min(k, n - 1, V - 1))
     tot = float((M.astype(np.float64) ** 2).sum())
     _, s, _ = randomized_svd(M, k, n_iter=5, random_state=seed)
     real = s ** 2 / tot
@@ -201,7 +202,9 @@ def cv_rank_curve(d: DimRedData, ranks, n_folds: int = 2, weighting: Optional[st
         tr, te = d.split_rows(fold, n_folds)
         if tr.sum() < 10 or te.sum() < 10:
             continue
-        pca = fit_pca(d, max(ranks), weighting=weighting, rows=tr, seed=seed)
+        # plain PCA: a union fit returns at most union_dim components, which would silently
+        # flatten the curve above that rank
+        pca = fit_pca(d, max(ranks), weighting=weighting or 'none', rows=tr, seed=seed)
         for key, rows, center in (('joint', te, 'global'), ('pre', te & (d.epoch == 0), 'epoch'),
                                   ('post', te & (d.epoch == 1), 'epoch')):
             if rows.sum() < 5:
@@ -225,7 +228,9 @@ def split_half(d: DimRedData, fitter: Callable[[DimRedData, np.ndarray], Decompo
     """Refit on the two halves of alternating time blocks; match each half to ``ref``.
 
     Returns per-component spatial |r| (half-vs-half, matched through ref), temporal r on all
-    frames, and principal angles (deg) between the two halves' real subspaces.
+    frames (both halves' time courses are projections over the same frames, so this is a
+    consistency check rather than an independent test; use ``spatial_r``), and principal angles
+    (deg) between the two halves' real subspaces.
     """
     halves = []
     for fold in (0, 1):
@@ -303,7 +308,8 @@ def epoch_capture(d: DimRedData, ranks, weightings=('none', 'equal_variance', 'u
             r2_only = np.array([bicv_r2(d, only.spatial_scaled[:min(r, Ke)], te_e, 'epoch', X=Xe)[0] for r in ranks])
             res['r2_epoch_only'][e] += r2_only
             for w in weightings:
-                r2j = np.array([bicv_r2(d, joint[w].spatial_scaled[:r], te_e, 'epoch', X=Xe)[0] for r in ranks])
+                kw = joint[w].k                                 # union fits can hold fewer than K dims
+                r2j = np.array([bicv_r2(d, joint[w].spatial_scaled[:min(r, kw)], te_e, 'epoch', X=Xe)[0] for r in ranks])
                 res['r2_joint'][w][e] += r2j
                 res['angles_deg'][w][e] = np.degrees(subspace_angles(
                     _real_basis(only.spatial_scaled[:min(K, Ke)]), _real_basis(joint[w].spatial_scaled[:K])))
@@ -368,6 +374,22 @@ def spectral_screens(d: DimRedData, dec: Decomposition, cutoff_hz: Optional[floa
         lo.append(p[f < 0.005].sum() / tot)
         hi.append(p[f > 0.8 * cutoff_hz].sum() / tot if cutoff_hz else 0.0)
     return {'drift_frac': np.array(lo), 'hf_frac': np.array(hi)}
+
+
+def flag_posture(dec: Decomposition, qc: dict) -> list:
+    """Per component: posture traces its high-passed time course follows (|r| > SUSPECT['posture_abs_r']).
+    A separate class from the artifact flags: posture-coupled components can be biology (5-HT follows
+    turning / pumping) or deformation; the report shows them, nothing deletes them."""
+    from .constants import POSTURE_QC
+    out = [[] for _ in range(dec.k)]
+    R = qc.get('r_hp')
+    if R is None or not R.size:
+        return out
+    for i in range(dec.k):
+        for j, nm in enumerate(qc['names']):
+            if nm in POSTURE_QC and abs(R[i, j]) > SUSPECT['posture_abs_r']:
+                out[i].append(f'{nm} r_hp={R[i, j]:+.2f}')
+    return out
 
 
 def flag_suspect(dec: Decomposition, qc: dict, spatial: dict, reliability: Optional[dict] = None) -> list:
@@ -440,12 +462,20 @@ def parcel_k_sweep(d: DimRedData, ks, embed_k: int = 20, seed: int = 0, min_ari:
     r2m = np.array([np.mean(r2[k]) for k in ks])
     ari = np.array([adjusted_rand_score(fold_labels[0][min(k, d.V - 1)], fold_labels[1][min(k, d.V - 1)])
                     if len(fold_labels) == 2 else np.nan for k in ks])
-    # held-out LOO R^2 keeps rising on spatially smooth fields, so K is chosen as the FINEST
-    # parcellation that is still reproducible across independent halves of the recording
-    ok = np.flatnonzero(ari >= min_ari)
+    # held-out LOO R^2 keeps rising on spatially smooth fields, so K is the FINEST parcellation
+    # that is reproducible across independent halves (ARI >= min_ari) AND predicts held-out voxels
+    # within `r2_tol` of the best K (no gain in prediction -> no finer parcels). Without any
+    # reproducible K the max-ARI K is reported and flagged.
+    r2_tol = 0.02
+    good_r2 = r2m >= np.nanmax(r2m) - r2_tol if np.isfinite(r2m).any() else np.ones(len(ks), bool)
+    ok = np.flatnonzero((ari >= min_ari) & good_r2)
+    if not ok.size:
+        ok = np.flatnonzero(ari >= min_ari)
+    reproducible = bool(ok.size)
     best = int(ks[ok[-1]]) if ok.size else int(ks[int(np.nanargmax(ari))])
     return {'ks': ks, 'loo_r2': r2m, 'homogeneity': np.array([np.mean(hom[k]) for k in ks]),
-            'split_half_ari': ari, 'min_ari': min_ari, 'best_k': best}
+            'split_half_ari': ari, 'min_ari': min_ari, 'best_k': best, 'reproducible': reproducible,
+            'r2_tol': r2_tol}
 
 
 # ======================================================================== DMD predictive check
@@ -502,6 +532,27 @@ def svca_rank(s: dict) -> int:
     return int(s['n_plateau'] if s.get('saturated') else s['n_reliable'])
 
 
+def epoch_rank(d: DimRedData, svca_e: dict, epoch: str, cfg, seed: int = 0) -> dict:
+    """Rank an epoch contributes to the union PCA. Trusted (``svca_rank``) only when the epoch has
+    at least ``cfg.min_epoch_s`` of good frames; a short epoch (worm001: 132 pre-encounter frames
+    saturate SVCA at 40 dims with 20% shared variance) is capped at
+    ``min(svca_rank, parallel-analysis rank on the epoch, n_frames // 10)``."""
+    rows = d.epoch_rows(epoch)
+    n = int(rows.sum())
+    r_svca = svca_rank(svca_e)
+    out = {'svca': r_svca, 'n_frames': n, 'seconds': n / d.fps, 'trusted': n / d.fps >= cfg.min_epoch_s}
+    if n < 12 or r_svca == 0:
+        out['rank'] = 0 if n < 12 else r_svca
+        return out
+    if out['trusted']:
+        out['rank'] = r_svca
+        return out
+    pa = shuffle_null(d, min(cfg.max_rank, n - 2), min(cfg.n_shuffles, 10), seed=seed, rows=rows)['n_significant']
+    out['parallel_analysis'] = int(pa)
+    out['rank'] = int(max(1, min(r_svca, max(pa, 1), n // 10)))
+    return out
+
+
 def choose_rank(svca_joint: dict, svca_epochs: Dict[str, dict], null: dict, cfg) -> dict:
     """Analysis rank from the SVCA plateau ranks (smallest rank holding 95% of the reliable
     variance), taking the max over joint / pre / post. Each epoch is centered separately, so the
@@ -513,9 +564,10 @@ def choose_rank(svca_joint: dict, svca_epochs: Dict[str, dict], null: dict, cfg)
         return {'rank': int(cfg.rank), 'rule': 'fixed'}
     cands = {'joint': svca_rank(svca_joint)}
     for e, s in svca_epochs.items():
-        cands[e] = svca_rank(s)
+        cands[e] = svca_rank(s) if not isinstance(s, dict) or 'rank' not in s else int(s['rank'])
+    cands['parallel_analysis'] = int(null.get('n_significant', 0))
     r = int(np.clip(max(cands.values()), cfg.min_rank, cfg.max_rank))
-    return {'rank': r, 'rule': 'max over (joint, pre, post) of SVCA rank (reliable dims; 95% plateau if saturated)',
+    return {'rank': r, 'rule': 'max over (joint SVCA plateau, capped epoch ranks, parallel analysis)',
             'candidates': cands,
             'reliable_dimensionality': {'joint': svca_joint.get('n_reliable'),
                                         **{e: s.get('n_reliable') for e, s in svca_epochs.items()}},
@@ -535,8 +587,9 @@ def _corr(a, b) -> float:
 
 def dmd_rank_sweep(d: DimRedData, pca: Decomposition, ranks=(2, 3, 4, 6, 8, 10, 12, 16, 20), delays: int = 1,
                    tls: bool = True, horizon_s: float = 5.0) -> dict:
-    """Choose the DMD rank by held-out one-step prediction gain over the better of persistence and
-    independent AR(1). Ranks with no gain fit noise modes (spurious frequencies / growth rates)."""
+    """Choose the DMD rank by held-out ``horizon_s``-ahead prediction gain over the better of
+    persistence and independent AR(1). Ranks with no gain fit noise modes (spurious frequencies /
+    growth rates)."""
     ranks = [int(r) for r in ranks if r <= pca.k]
     rows = []
     for r in ranks:
@@ -553,3 +606,72 @@ def dmd_rank_sweep(d: DimRedData, pca: Decomposition, ranks=(2, 3, 4, 6, 8, 10, 
     return {'ranks': ranks, 'dmd_r2': dmd, 'baseline_r2': base, 'gain': gain, 'best_rank': best,
             'horizon_s': horizon_s,
             'any_gain': bool(np.nanmax(gain) > 0) if ok.any() else False}
+
+
+# ======================================================================== spatial-scale sweep
+def scale_sweep(inputs: dict, cfg, sigmas=None, seed: int = 0, n_top: int = 8, parcel_k: int = 25,
+                verbose: bool = True) -> dict:
+    """Choose the spatial smoothing scale by held-out reproducibility.
+
+    For every sigma (um): build the data (smoothing + auto pooling), then SVCA shared variance
+    (joint), split-half spatial |r| of the top ``n_top`` PCs (plain PCA per half), and the
+    split-half ARI of a ``parcel_k`` Ward parcellation. The chosen sigma is the smallest whose mean
+    top-PC split-half r is within 5% of the best (no more blur than reproducibility demands).
+    """
+    from .data import from_inputs
+    from .methods import fit_pca, ward_labels
+    from sklearn.metrics import adjusted_rand_score
+    sigmas = list(cfg.scale_sweep if sigmas is None else sigmas)
+    out = {'sigma_um': sigmas, 'n_voxels': [], 'pool': [], 'shared_frac': [], 'split_half_r': [],
+           'split_half_r_top': [], 'parcel_ari': []}
+    for sg in sigmas:
+        d = from_inputs(inputs, cfg, smooth_um=float(sg), verbose=False)
+        nc = int(min(cfg.max_rank, 20, d.fit_rows.sum() - 2, d.V - 1))
+        sv = svca(d, nc, seed=seed)
+        halves, labs = [], []
+        for fold in (0, 1):
+            tr, _ = d.split_rows(fold, 2)
+            p = fit_pca(d, min(n_top, nc), weighting='none', rows=tr, seed=seed)
+            halves.append(p)
+            emb = (p.spatial_scaled.T * p.extras['sv'][None]).astype(np.float32)
+            labs.append(ward_labels(d, emb, [parcel_k])[min(parcel_k, d.V - 1)])
+        _, r = match_components(halves[0].spatial_scaled, halves[1].spatial_scaled)
+        ari = float(adjusted_rand_score(labs[0], labs[1]))
+        out['n_voxels'].append(int(d.V))
+        out['pool'].append(list(d.pool))
+        out['shared_frac'].append(float(sv['shared_frac']))
+        out['split_half_r'].append(r.tolist())
+        out['split_half_r_top'].append(float(np.mean(r)))
+        out['parcel_ari'].append(ari)
+        if verbose:
+            print(f'[dimred] scale sweep sigma={sg:g} um: {d.V} voxels, pool {d.pool}, shared {sv["shared_frac"]:.2f}, '
+                  f'split-half r {np.mean(r):.2f}, parcel ARI {ari:.2f}', flush=True)
+        del d
+    score = np.asarray(out['split_half_r_top'])
+    best = float(np.nanmax(score))
+    ok = np.flatnonzero(score >= 0.95 * best)
+    out['chosen_sigma_um'] = float(sigmas[int(ok[0])]) if ok.size else float(sigmas[int(np.nanargmax(score))])
+    out['rule'] = 'smallest sigma whose mean split-half r of the top PCs is within 5% of the best'
+    return out
+
+
+# ======================================================================== NMF: choose K
+def nmf_k_sweep(d: DimRedData, ks, restarts: int = 1, seed: int = 0, min_r: float = 0.8) -> dict:
+    """K for NMF = the largest K whose maps reproduce across the two halves of the recording
+    (mean Hungarian-matched |r| >= ``min_r``); ``best_k`` is None when no K does (the window
+    carries no reproducible non-negative structure: no NMF is fitted)."""
+    from .methods import fit_nmf
+    ks = sorted(set(int(k) for k in ks if k < min(d.V, int(d.fit_rows.sum()) - 1)))
+    rs = []
+    for K in ks:
+        halves = []
+        for fold in (0, 1):
+            tr, _ = d.split_rows(fold, 2)
+            halves.append(fit_nmf(d, K, rows=tr, restarts=restarts, seed=seed))
+        _, r = match_components(halves[0].spatial_scaled, halves[1].spatial_scaled)
+        rs.append(float(np.mean(r)))
+    rs = np.asarray(rs)
+    ok = np.flatnonzero(rs >= min_r)
+    best = int(ks[ok[-1]]) if ok.size else None
+    return {'ks': ks, 'split_half_r': rs, 'min_r': min_r, 'best_k': best,
+            'best_k_any': int(ks[int(np.argmax(rs))]) if len(ks) else None}

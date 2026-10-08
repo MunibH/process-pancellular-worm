@@ -88,7 +88,7 @@ one at a time:
 
 ```bash
 cd ~/code/g5ht/g5ht-pipeline          && uv sync --frozen   # numpy 2.x, itk-elastix, torch, zarr 3, nd2reader
-cd ~/code/g5ht/g5ht-analysis          && uv sync --frozen   # + dash/plotly for the QC app
+cd ~/code/g5ht/g5ht-analysis          && uv sync --frozen   # + dash/plotly for the QC app; installs g5ht_preproc (editable)
 cd ~/code/g5ht/wholistic_registration && uv sync --frozen   # cupy-cuda12x[ctk] (GPU; CUDA libs as wheels), zarr 2
 ```
 
@@ -224,6 +224,7 @@ uv run --no-sync python parbatch/launch_zarr.py                            # (# 
 uv run --no-sync python parbatch/launch_zarr.py --reg-type registered_elastix
 uv run --no-sync python parbatch/launch_nir.py --time 3:00:00 --gpus h100:1     # (# NIR) sync + NIR segmentation + behavior
 uv run --no-sync python parbatch/launch_validation.py                      # (# VALIDATE_REGISTRATION) → <dataset>/validation/
+uv run --no-sync python parbatch/launch_validation.py --movies-only        # only the full-length registered_*/ *_overlay movies
 ```
 
 * The NIR pipeline (`nir/nir_pipeline.py`) runs **sync → segmentation → spline → head/tail
@@ -237,7 +238,11 @@ uv run --no-sync python parbatch/launch_validation.py                      # (# 
   `11_fixed_vs_registered.mp4`) and `validation/finetuned/` (`registered_finetuned.mp4`,
   `registered_finetuned_overlay.mp4`, `12_elastix_vs_finetuned.mp4`). It also writes
   per-volume NCC in `validation/registration/registration_per_frame.csv` and montages of the
-  lowest-NCC volumes in `*_worst_frames.png`.
+  lowest-NCC volumes in `*_worst_frames.png`. `--movies-only` writes just the four standalone
+  movies, `registered_<x>.mp4` (red=RFP, green=GFP) and `registered_<x>_overlay.mp4` (magenta=fixed RFP,
+  green=registered RFP, so aligned structure looks white), as H.264 to the same folders. It
+  touches no metrics or `verdict.txt`. Runtime is set by `/orcd/data` NFS read throughput (each
+  registered folder is about 19 GB), so the launcher defaults to 32 parallel readers.
 * Zarr metadata (baseline/encounter frames, bad frames) is added in `pipeline.ipynb` §12 and
   `add_zarr_metadata.ipynb`.
 
@@ -271,8 +276,10 @@ encounter label is `<dataset>/qc/encounter.json`. Use the Preprocess Studio
   `python -m nir.qc ...` (Dash apps; work over SSH port-forwarding): check registration,
   fine-tuning and preprocessing quality.
 * `run_dimred.py` / `batch/launch_dimred_slurm.py` / `notebooks/dimred.ipynb` (`g5ht_dimred`): validated
-  dimensionality reduction (SVCA rank, union-of-epochs PCA, ICA, parcels, DMD, complex-PCA
-  propagation) → `<dataset>/dimred/<run>/report.html` + `features.csv` for behavior models.
+  dimensionality reduction (spatial-scale sweep, SVCA rank, union-of-epochs PCA, ICA, NMF, parcels,
+  DMD, complex-PCA propagation, encounter coding directions, global-signal residual; windows
+  all/peri/pre/post) → `<dataset>/dimred/<run>/report.html`, `components.h5`, `features.csv`,
+  `features_long.csv`, `rois.csv` for behavior models.
 * `legacy/validate_preprocessing.py` and the dated
   `analysis_*/preprocess_*` notebooks: method comparisons and exploratory analyses.
 
@@ -324,7 +331,7 @@ Plan for **about 200 GB of scratch space per recording** while it is being proce
 | `launch_wholistic.py` | 2:00:00 | 16 | 32G | h100:1 |
 | `launch_zarr.py` | 0:30:00 | 4 | 10G | none (`ou_bcs_normal,mit_normal`) |
 | `launch_nir.py` | 3:00:00 | 16 | 64G | h100:1 |
-| `launch_validation.py` | 1:00:00 | 8 | 10G | none |
+| `launch_validation.py` | 2:00:00 (1:00:00 `--movies-only`) | 32 | 32G (16G `--movies-only`) | none |
 | `launch_register.py` | 4:00:00 | 16 | 32G | none (4 volumes x 4 threads per task, 50 volumes per task) |
 | `launch_preprocess_slurm.py` | 2:00:00 (signal only 1:00:00) | 8 | 64G (signal only 24G) | none (`ou_bcs_normal,mit_normal`) |
 | `launch_dimred_slurm.py` | 2:00:00 | 8 | 48G | none (`ou_bcs_normal,mit_normal`) |

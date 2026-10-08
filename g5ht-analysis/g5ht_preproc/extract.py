@@ -22,7 +22,7 @@ import tifffile
 from . import background as bgm
 from . import context
 from . import io
-from .frames import zncc_rows
+from .frames import patch_grid, zncc_patches, zncc_rows
 from .params import EXTRACT_FIELDS, PreprocParams
 from .voxels import gmm_threshold
 
@@ -34,16 +34,29 @@ def _log(msg):
 
 
 def _channels(raw, z, p, bg_g=None, bg_r=None):
-    """float32 (T,H,W) GFP/RFP for plane z with missing pixels NaN and background removed."""
+    """float32 (T,H,W) GFP/RFP for plane z with missing pixels NaN and background removed.
+
+    ``bg_*`` is either (T,) (one value per frame) or (T, W) (per-frame x-profile, 'ap' mode)."""
     g = raw[:, p.gfp_chan, z].astype(np.float32)
     r = raw[:, p.rfp_chan, z].astype(np.float32)
     miss = r <= 0
     g[miss] = np.nan
     r[miss] = np.nan
     if bg_g is not None:
-        g -= bg_g[:, None, None]
-        r -= bg_r[:, None, None]
+        if np.ndim(bg_g) == 2:
+            g -= bg_g[:, None, :]
+            r -= bg_r[:, None, :]
+        else:
+            g -= bg_g[:, None, None]
+            r -= bg_r[:, None, None]
     return g, r
+
+
+def _bg_pixels(bg, p, W):
+    """Background array for _channels: (T, W) from (T, nX) columns in 'ap' mode, else (T,)."""
+    if p.bg_mode == 'ap':
+        return bgm.columns_to_pixels(bg, p.bg_column_px, W)
+    return bg
 
 
 def cache_is_current(out_dir: str, p: PreprocParams, attrs: dict) -> bool:
@@ -86,23 +99,33 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     b = p.bin_hw
     Hb, Wb = H // b, W // b
     off2d = bgm.offworm_mask(mask2d, p.bg_dilate_px)
+    ann2d = bgm.annulus_mask(mask2d, p.bg_inner_px, p.bg_outer_px)
     smooth = max(1, int(round(p.bg_smooth_s * fps)))
     ref_idx = np.unique(np.linspace(0, T - 1, min(T, p.ref_max_frames)).astype(int))
+    bounds, centers = patch_grid(mask2d, p.patch_px, p.patch_step_px)
+    _log(f'local registration QC: {len(bounds)} patches of {p.patch_px} px (step {p.patch_step_px}); '
+         f'background mode {p.bg_mode} ({p.bg_stat})')
+
+    def background(vol, z):
+        if p.bg_mode == 'ap':
+            return bgm.background_columns(vol, ann2d, p.bg_column_px, smooth, p.bg_stat, p.bg_percentile)
+        return bgm.background_trace(vol, off2d, p.bg_percentile, smooth, stat=p.bg_stat)
 
     # ---------------------------------------------------------------- A1
     def a1(j):
         z = zs[j]
-        bg_g = bgm.background_trace(raw[:, p.gfp_chan, z], off2d, p.bg_percentile, smooth)
-        bg_r = bgm.background_trace(raw[:, p.rfp_chan, z], off2d, p.bg_percentile, smooth)
+        bg_g = background(raw[:, p.gfp_chan, z], z)
+        bg_r = background(raw[:, p.rfp_chan, z], z)
         sat = ((raw[:, p.gfp_chan, z] >= p.sat_value) | (raw[:, p.rfp_chan, z] >= p.sat_value)).sum(0)
-        g, r = _channels(raw, z, p, bg_g, bg_r)
+        g, r = _channels(raw, z, p, _bg_pixels(bg_g, p, W), _bg_pixels(bg_r, p, W))
         with np.errstate(all='ignore'):
             rref = np.nanmedian(r[ref_idx], axis=0)
             gref = np.nanmedian(g[ref_idx], axis=0)
         zn = zncc_rows(r, rref, mask2d)
+        zp = zncc_patches(r, rref, mask2d, bounds)
         miss = np.isnan(r[:, mask2d]).mean(1) if mask2d.any() else np.zeros(T)
         return dict(bg_g=bg_g, bg_r=bg_r, sat=sat.astype(np.int32), rref=rref.astype(np.float32),
-                    gref=gref.astype(np.float32), zncc=zn, miss=miss.astype(np.float32))
+                    gref=gref.astype(np.float32), zncc=zn, zncc_patch=zp, miss=miss.astype(np.float32))
 
     _log(f'A1: background / references / ZNCC on {Z} planes')
     with ThreadPoolExecutor(max_workers=max(1, n_jobs)) as ex:
@@ -126,7 +149,7 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     # ---------------------------------------------------------------- A2
     def a2(j):
         z = zs[j]
-        g, r = _channels(raw, z, p, A[j]['bg_g'], A[j]['bg_r'])
+        g, r = _channels(raw, z, p, _bg_pixels(A[j]['bg_g'], p, W), _bg_pixels(A[j]['bg_r'], p, W))
         gb = bgm.bin_mean(g, tissue[j], b, p.min_pix_per_bin)
         rb = bgm.bin_mean(r, tissue[j], b, p.min_pix_per_bin)
         gfp_a[:, j] = gb
@@ -154,8 +177,17 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     io.put(grp, 'gfp_ref_native', gfp_ref, chunks=(1, H, W))
     io.put(grp, 'tissue_native', tissue, chunks=(1, H, W))
     io.put(grp, 'zncc_tz', np.stack([a['zncc'] for a in A], 1))
-    io.put(grp, 'bg_gfp_tz', np.stack([a['bg_g'] for a in A], 1))
-    io.put(grp, 'bg_rfp_tz', np.stack([a['bg_r'] for a in A], 1))
+    io.put(grp, 'zncc_patch_tz', np.stack([a['zncc_patch'] for a in A], 1).astype(np.float32))   # (T, Z, nP)
+    io.put(grp, 'patch_bounds', bounds.astype(np.int32))
+    io.put(grp, 'patch_centers', centers.astype(np.float32))
+    bgg = np.stack([a['bg_g'] for a in A], 1)
+    bgr = np.stack([a['bg_r'] for a in A], 1)
+    if p.bg_mode == 'ap':                                   # (T, Z, nX) profiles + their x-mean
+        io.put(grp, 'bg_gfp_txw', bgg.astype(np.float32))
+        io.put(grp, 'bg_rfp_txw', bgr.astype(np.float32))
+        bgg, bgr = bgg.mean(2), bgr.mean(2)
+    io.put(grp, 'bg_gfp_tz', bgg.astype(np.float32))
+    io.put(grp, 'bg_rfp_tz', bgr.astype(np.float32))
     io.put(grp, 'missing_native_tz', np.stack([a['miss'] for a in A], 1))
     io.put(grp, 'gfp_med_tz', np.stack([x['gmed'] for x in B], 1))
     io.put(grp, 'rfp_med_tz', np.stack([x['rmed'] for x in B], 1))

@@ -240,7 +240,14 @@ def load_behavior(nir_path, sync_path, params_path=None, pumps_path=None, load_s
 
     nir_time = np.array(rez['frame_indices']) / p.save_nir_fps
     confocal_time = aggregate_to_confocal(nir_time, sync['confocal_to_nir'])
-    angle_matrix_confocal = aggregate_to_confocal(rez['angle_matrix'], sync['confocal_to_nir'], circular=True)
+    # angle_matrix holds VALID frames only; expand to all NIR frames before indexing by NIR frame number
+    am = np.asarray(rez['angle_matrix'], float)
+    vm = np.asarray(rez.get('valid_mask', np.ones(len(rez['frame_indices']), bool)), bool)
+    if am.shape[0] == vm.sum() and am.shape[0] != vm.size:
+        full = np.full((vm.size, am.shape[1]), np.nan)
+        full[vm] = am
+        am = full
+    angle_matrix_confocal = aggregate_to_confocal(am, sync['confocal_to_nir'], circular=True)
 
     metrics_nir = _collect_metrics(rez)
     n_nir = len(rez['frame_indices'])

@@ -16,6 +16,10 @@ Intended to be called from the Slurm array job submitted by parbatch/launch_vali
     uv run --no-sync python validate_processed_output.py \\
         --nd2 /path/to/dataset.nd2 --stack-length 41
 
+    # Only (re)make the full-length registered_*.mp4 and *_overlay.mp4 movies:
+    uv run --no-sync python validate_processed_output.py \\
+        --nd2 /path/to/dataset.nd2 --movies-only
+
     # Specify a custom noise file:
     uv run --no-sync python validate_processed_output.py \\
         --nd2 /path/to/dataset.nd2 --noise-path noise/noise_111125.tif
@@ -23,10 +27,14 @@ Intended to be called from the Slurm array job submitted by parbatch/launch_vali
 Registration (steps 11/12) is evaluated on EVERY registered volume (no frame skipping):
 each volume is read once, in parallel ($SLURM_CPUS_PER_TASK workers), and that single
 pass produces the per-frame NCC/nMSE metrics, the temporal-std map and all full-length
-movies. Movie intensity ranges (rmax/gmax) follow the strain-based defaults used in
-pipeline.ipynb (ISg5HT 850/150, gfp 1000/400, exg5HT 400/100).
+movies. Movie intensity ranges (rmax/gmax) are set per dataset from the fixed frame (99.5th
+percentile of the in-mask MIP) and held constant over the movie.
 
-Outputs (all under <OUT_DIR>/validation/):
+Movies: registered_<x>.mp4 is the GFP/RFP MIP (green/red); registered_<x>_overlay.mp4 is
+the fixed-frame RFP MIP in magenta over the registered RFP MIP in green, so well-registered
+structure shows white. Both are standalone (one panel), every volume, H.264.
+
+Outputs (all under <OUT_DIR>/validation/, or --val-dir):
     summary.csv                       — aggregated pass/warn/fail metrics
     verdict.txt                       — PASS/WARN/FAIL + reprocess hints (read by check_status.py)
     00_inventory.csv                  — artifact presence table (+ missing volume numbers)
@@ -57,11 +65,13 @@ Outputs (all under <OUT_DIR>/validation/):
 
 import argparse
 import glob
+import io
 import json
 import multiprocessing as mp
 import os
 import re
 import sys
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -140,7 +150,7 @@ def frame_num(path):
 
 
 def get_display_range(nd2_path):
-    """Strain-based (rmax, gmax) movie clip values — same defaults as pipeline.ipynb."""
+    """Strain-based (rmax, gmax) defaults from pipeline.ipynb — fallback only (see set_display_range)."""
     name = Path(nd2_path).name.lower()
     if 'isg5ht' in name:
         return 850, 150
@@ -152,7 +162,15 @@ def get_display_range(nd2_path):
 
 
 def read_tif(path):
-    return tifffile.imread(str(path))
+    """Read a tif with ONE bulk read, then decode from memory.
+
+    On the NFS-mounted /orcd/data, tifffile.imread(path) on our ImageJ hyperstacks issues one
+    small read per page (78 pages per volume), which is several times slower than a single
+    sequential read and degrades badly with many parallel readers.
+    """
+    with open(path, 'rb') as f:
+        buf = f.read()
+    return tifffile.imread(io.BytesIO(buf))
 
 
 def has(name):
@@ -214,7 +232,9 @@ def nmse(a, b, mask=None):
 def montage(images, ncols=8, titles=None, cmap=None, scale=1.8, suptitle=None):
     n = len(images)
     nrows = int(np.ceil(n / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * scale, nrows * scale))
+    ih, iw = np.shape(images[0])[:2] if n else (1, 1)
+    row_h = scale * ih / iw + (0.25 if titles is not None else 0)   # keep panel aspect (e.g. 200x500)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * scale, nrows * row_h + (0.4 if suptitle else 0)))
     axes = np.atleast_1d(axes).ravel()
     for i, ax in enumerate(axes):
         if i < n:
@@ -235,9 +255,10 @@ def montage(images, ncols=8, titles=None, cmap=None, scale=1.8, suptitle=None):
 _W = {}   # per-worker state, set once by _init_reg_worker (avoids re-pickling the fixed frame)
 
 
-def _init_reg_worker(fixed_rfp_raw, fixed_rfp_norm, fmask2d, rmax, gmax):
+def _init_reg_worker(fixed_rfp_raw, fixed_rfp_norm, fmask2d, rmax, gmax, metrics=True):
     _W.update(fixed_raw=fixed_rfp_raw, fixed_norm=fixed_rfp_norm, mask=fmask2d,
-              rmax=float(rmax), gmax=float(gmax))
+              rmax=float(rmax), gmax=float(gmax), metrics=metrics,
+              fixed8=_clip8(fixed_rfp_raw, rmax))
 
 
 def _label(img, text, sub=None):
@@ -260,6 +281,23 @@ def rgb_abs(mip2, rmax, gmax):
     return rgb
 
 
+def set_display_range(fixed_vol, fmask2d=None, pct=99.5):
+    """Set the movie clip values RMAX/GMAX from the fixed frame (in-mask MIP percentile).
+
+    Brightness varies ~10x between worms of the same strain (e.g. 20260925 gfprfp worm001 vs
+    worm002 RFP), so the strain table in pipeline.ipynb leaves many movies nearly black. The
+    range is constant over the whole movie (temporal changes stay visible), and fixed and
+    registered RFP share one range so that white in the overlay really means agreement.
+    """
+    global RMAX, GMAX
+    m = mip_z(fixed_vol).astype(np.float32)
+    sel = fmask2d if fmask2d is not None and fmask2d.any() else np.ones(m.shape[1:], bool)
+    r, g = (float(np.percentile(m[c][sel], pct)) for c in (1, 0))
+    fr, fg = get_display_range(INPUT_ND2_PTH)
+    RMAX, GMAX = (r if r > 0 else fr), (g if g > 0 else fg)
+    print(f'  movie display range (fixed-frame in-mask p{pct}): rmax={RMAX:.0f} gmax={GMAX:.0f}', flush=True)
+
+
 def _reg_frame_worker(task):
     """Read one registered volume -> metrics + uint8 RGB (GFP/RFP) and overlay frames."""
     idx, path = task
@@ -267,15 +305,16 @@ def _reg_frame_worker(task):
     t = f'vol {fn:04d}  t={(fn if fn >= 0 else idx) / CONFOCAL_FPS:.1f}s'
     try:
         m = mip_z(read_tif(path)).astype(np.float32)   # (C, H, W)
-        rfp_norm = norm_pct(m[1])
-        rgb = rgb_abs(m, _W['rmax'], _W['gmax'])
-        ov = np.zeros_like(rgb)
-        f8 = _clip8(_W['fixed_raw'], _W['rmax'])
+        rgb = rgb_abs(m, _W['rmax'], _W['gmax'])          # red = RFP, green = GFP
+        ov = np.zeros_like(rgb)                          # magenta = fixed RFP, green = moving RFP
+        f8 = _W['fixed8']
         ov[..., 0] = f8; ov[..., 2] = f8; ov[..., 1] = _clip8(m[1], _W['rmax'])
-        return dict(frame=fn, ok=True, error='',
-                    ncc=ncc(rfp_norm, _W['fixed_norm'], _W['mask']),
-                    nmse=nmse(rfp_norm, _W['fixed_norm'], _W['mask']),
-                    rfp_norm=rfp_norm,
+        rfp_norm, c, e = None, np.nan, np.nan
+        if _W['metrics']:
+            rfp_norm = norm_pct(m[1])
+            c = ncc(rfp_norm, _W['fixed_norm'], _W['mask'])
+            e = nmse(rfp_norm, _W['fixed_norm'], _W['mask'])
+        return dict(frame=fn, ok=True, error='', ncc=c, nmse=e, rfp_norm=rfp_norm,
                     rgb=_label(rgb, t),
                     overlay=_label(ov, t, 'magenta=fixed  green=registered'))
     except Exception as e:
@@ -284,34 +323,65 @@ def _reg_frame_worker(task):
 
 
 class _MovieWriter:
-    """Thin cv2.VideoWriter wrapper: RGB uint8 in, lazily opened on the first frame."""
+    """Streaming RGB-uint8 -> .mp4 writer, opened lazily on the first frame.
+
+    Uses H.264 (libx264, yuv420p, CRF 18) through the static ffmpeg bundled with imageio-ffmpeg:
+    plays everywhere (browsers/QuickTime/PowerPoint) and encodes in a separate process, so it
+    overlaps with volume reading. Falls back to OpenCV's mp4v if imageio-ffmpeg is unavailable.
+    Odd frame sizes are padded by one pixel (yuv420p needs even dimensions); frames are never
+    rescaled.
+    """
 
     def __init__(self, name, subdir, fps=MOVIE_FPS):
         d = VAL_DIR / subdir
         d.mkdir(parents=True, exist_ok=True)
-        self.path, self.fps, self.vw, self.n, self.shape = d / name, fps, None, 0, None
+        self.path, self.fps, self.n, self.shape = d / name, fps, 0, None
+        self.gen = self.vw = None
 
-    def write(self, rgb):
-        if self.vw is None:
-            self.shape = rgb.shape[:2]
-            h, w = self.shape
+    def _open(self, h, w):
+        self.shape = (h, w)
+        H, W = h + h % 2, w + w % 2
+        try:
+            import imageio_ffmpeg
+            self.gen = imageio_ffmpeg.write_frames(
+                str(self.path), (W, H), pix_fmt_in='rgb24', pix_fmt_out='yuv420p', fps=self.fps,
+                codec='libx264', quality=None, macro_block_size=1, ffmpeg_log_level='error',
+                output_params=['-crf', '18', '-preset', 'veryfast', '-movflags', '+faststart'])
+            self.gen.send(None)
+        except Exception as e:
+            print(f'  [WARN] imageio-ffmpeg unavailable ({e}); falling back to cv2 mp4v', flush=True)
+            self.gen = None
             self.vw = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*'mp4v'),
-                                      self.fps, (w, h))
+                                      self.fps, (W, H))
             if not self.vw.isOpened():
                 raise RuntimeError(f'cv2.VideoWriter could not open {self.path}')
+        self.pad = (H - h, W - w)
+
+    def write(self, rgb):
+        if self.shape is None:
+            self._open(*rgb.shape[:2])
         if rgb.shape[:2] != self.shape:
-            rgb = cv2.resize(rgb, self.shape[::-1])
-        self.vw.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            raise ValueError(f'{self.path.name}: frame {rgb.shape[:2]} != movie {self.shape}')
+        if any(self.pad):
+            rgb = np.pad(rgb, ((0, self.pad[0]), (0, self.pad[1]), (0, 0)))
+        if self.gen is not None:
+            self.gen.send(np.ascontiguousarray(rgb))
+        else:
+            self.vw.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         self.n += 1
 
     def close(self):
+        if self.gen is not None:
+            self.gen.close()
         if self.vw is not None:
             self.vw.release()
+        if self.n:
             print(f'  saved movie  {self.path.relative_to(VAL_DIR)}  ({self.n} frames @ {self.fps}fps)',
                   flush=True)
 
 
-def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, keep_rgb=False):
+def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, keep_rgb=False,
+                    metrics=True):
     """Read every volume in OUT_DIR/<subdir> once (in parallel) and write all full-length movies.
 
     Writes  <out_subdir>/<subdir>.mp4, <out_subdir>/<subdir>_overlay.mp4 and, if given,
@@ -323,7 +393,7 @@ def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, k
     """
     files = list_tifs(subdir)
     fixed_mip = mip_z(fixed_vol).astype(np.float32)
-    init = (fixed_mip[1], norm_pct(fixed_mip[1]), fmask2d, RMAX, GMAX)
+    init = (fixed_mip[1], norm_pct(fixed_mip[1]), fmask2d, RMAX, GMAX, metrics)
     blank = np.zeros((*fixed_mip.shape[1:], 3), np.uint8)
 
     w_reg = _MovieWriter(f'{subdir}.mp4', out_subdir)
@@ -333,6 +403,7 @@ def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, k
     rows, kept = [], {}
     s1 = s2 = None; n_ok = 0
     tasks = list(enumerate(map(str, files)))
+    t0 = time.time()
     print(f'  scanning {len(files)} volumes in {subdir}/ with {N_WORKERS} worker(s)...', flush=True)
     pool = mp.get_context('fork').Pool(N_WORKERS, _init_reg_worker, init) if N_WORKERS > 1 else None
     if pool is None:
@@ -342,10 +413,11 @@ def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, k
         for i, r in enumerate(it):
             rows.append({k: r[k] for k in ('frame', 'ncc', 'nmse', 'ok', 'error')})
             if r['ok']:
-                x = r['rfp_norm'].astype(np.float64)
-                s1 = x if s1 is None else s1 + x
-                s2 = x * x if s2 is None else s2 + x * x
-                n_ok += 1
+                if r['rfp_norm'] is not None:
+                    x = r['rfp_norm'].astype(np.float64)
+                    s1 = x if s1 is None else s1 + x
+                    s2 = x * x if s2 is None else s2 + x * x
+                    n_ok += 1
                 rgb, ov = r['rgb'], r['overlay']
             else:
                 print(f'  [WARN] unreadable {files[i].name}: {r["error"]}', flush=True)
@@ -359,7 +431,8 @@ def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, k
             if keep_rgb:
                 kept[r['frame']] = rgb
             if i and i % 200 == 0:
-                print(f'    {i}/{len(files)}', flush=True)
+                el = time.time() - t0
+                print(f'    {i}/{len(files)}  ({i / el:.1f} vol/s)', flush=True)
     finally:
         if pool is not None:
             pool.close(); pool.join()
@@ -367,6 +440,8 @@ def scan_registered(subdir, fixed_vol, fmask2d, out_subdir, side_by_side=None, k
             if w is not None:
                 w.close()
 
+    el = time.time() - t0
+    print(f'  scanned {len(files)} volumes in {el:.0f}s ({len(files) / max(el, 1e-6):.1f} vol/s)', flush=True)
     tstd = None
     if n_ok:
         mean = s1 / n_ok
@@ -448,11 +523,12 @@ def step0_inventory():
         elif typ == 'glob':
             g = list(Path(OUT_DIR).glob(art))
             rows.append(dict(step=label, artifact=art, present=len(g) > 0, count=len(g),
-                             detail=', '.join(p.name for p in g) or '-'))
+                             detail=', '.join(p.name for p in g) or '-', missing=''))
         else:
             p = Path(OUT_DIR) / art
             rows.append(dict(step=label, artifact=art, present=p.exists(), count=int(p.exists()),
-                             detail=f'{p.stat().st_size / 1e6:.1f} MB' if p.exists() else 'missing'))
+                             detail=f'{p.stat().st_size / 1e6:.1f} MB' if p.exists() else 'missing',
+                             missing=''))
     inventory = pd.DataFrame(rows)
     inventory.to_csv(VAL_DIR / '00_inventory.csv', index=False)
     n_present = int(inventory.present.sum())
@@ -510,7 +586,7 @@ def step1_shear():
             raw = pipeline_utils.get_stack_from_nd2(
                 INPUT_ND2_PTH, frame_num(smp), noise_stack,
                 stack_shape=(STACK_LENGTH, 2, 512, 512),
-                trim=0, denoise=False)
+                trim=0, denoise=False)[z2keep[0]:z2keep[1]]   # same z-range as shear_corrected
             fig, ax = plt.subplots(1, 3, figsize=(13, 4))
             ax[0].imshow(rgb_from_mip(mip_z(raw)));  ax[0].set_title('raw (nd2) MIP');       ax[0].axis('off')
             ax[1].imshow(rgb_from_mip(mip_z(vol)));  ax[1].set_title('shear_corrected MIP'); ax[1].axis('off')
@@ -834,7 +910,7 @@ def step10_fixed():
         if cols:
             cdf.head(10).set_index('frame')[cols].plot(kind='bar', ax=ax[1])
             ax[1].set_title('fixed-frame candidate scores (top 10, normalised)')
-            ax[1].legend(fontsize=7)
+            ax[1].legend(fontsize=7, ncol=3, loc='upper center', bbox_to_anchor=(0.5, -0.18))
         if (Path(OUT_DIR) / 'fixed_frame.txt').exists():
             log_metric(step, 'fixed frame pinned', 'fixed_frame.txt', 'info')
     else:
@@ -857,6 +933,8 @@ def step11_registration(fx, fm):
     fixed_vol = read_tif(fx[0])
     fixed_rfp = norm_pct(mip_z(fixed_vol)[1])
     fmask2d = read_tif(fm[0]).astype(bool) if fm else np.ones_like(fixed_rfp, bool)
+    set_display_range(fixed_vol, fmask2d)
+    log_metric(step, 'movie display range rmax/gmax', f'{RMAX:.0f}/{GMAX:.0f}')
     fixed_rgb = _label(rgb_abs(mip_z(fixed_vol).astype(np.float32), RMAX, GMAX),
                        f'fixed vol {frame_num(fx[0]):04d}')
 
@@ -919,6 +997,7 @@ def step12_finetune(fx, fm, reg):
         fmask2d = reg['fmask2d']
     else:
         fmask2d = read_tif(fm[0]).astype(bool) if fm else np.ones(fixed_vol.shape[-2:], bool)
+        set_display_range(fixed_vol, fmask2d)
     sbs = ('12_elastix_vs_finetuned.mp4', reg['rgb']) if reg and reg['rgb'] else None
     res = scan_registered('registered_finetuned', fixed_vol, fmask2d, 'finetuned', side_by_side=sbs)
     if reg:
@@ -1049,8 +1128,44 @@ def write_summary():
 # Entry point
 # -------------------------------------------------------------------------------
 
+MOVIE_DIRS = {'registered_elastix': 'registration', 'registered_finetuned': 'finetuned'}
+
+
+def run_movies_only():
+    """Only write the standalone full-length registered_*.mp4 / registered_*_overlay.mp4 movies.
+
+    No metrics, figures, summary.csv or verdict.txt are touched.
+    """
+    print('\n== Movies only ==', flush=True)
+    fx = sorted(Path(OUT_DIR).glob('fixed_[0-9][0-9][0-9][0-9].tif'))
+    if not fx:
+        print(f'  [FAIL] no fixed_####.tif in {OUT_DIR}; overlay movies need the fixed frame', flush=True)
+        return 1
+    fixed_vol = read_tif(fx[0])
+    print(f'  fixed frame: {fx[0].name}', flush=True)
+    fm = sorted(Path(OUT_DIR).glob('fixed_mask_[0-9][0-9][0-9][0-9].tif'))
+    set_display_range(fixed_vol, read_tif(fm[0]).astype(bool) if fm else None)
+    n_done = 0
+    for subdir, out_subdir in MOVIE_DIRS.items():
+        if not list_tifs(subdir):
+            print(f'  {subdir}/ missing or empty — skipped', flush=True)
+            continue
+        res = scan_registered(subdir, fixed_vol, np.ones(fixed_vol.shape[-2:], bool), out_subdir,
+                              metrics=False)
+        n_bad = int((~res['df'].ok).sum())
+        if n_bad:
+            print(f'  [WARN] {n_bad} unreadable volume(s) in {subdir}/ (written as black frames)', flush=True)
+        n_done += 1
+    return 0 if n_done else 1
+
+
 def run(nd2_path: str, stack_length: int = 41,
-        noise_path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'noise', 'noise_111125.tif')):
+        noise_path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'noise', 'noise_111125.tif'),
+        movies_only: bool = False, val_dir: str = None):
+    """Validate one dataset (or, with movies_only, just write the registered movies).
+
+    val_dir overrides the output folder (default <OUT_DIR>/validation). Returns an exit code.
+    """
     global OUT_DIR, VAL_DIR, num_frames, N_KEEP, z2keep
     global HAVE_ND2, INPUT_ND2_PTH, STACK_LENGTH, NOISE_PTH, SUMMARY, RMAX, GMAX
     global height, width, num_channels
@@ -1064,8 +1179,17 @@ def run(nd2_path: str, stack_length: int = 41,
     INPUT_ND2_PTH = nd2_path.strip()
     RMAX, GMAX = get_display_range(INPUT_ND2_PTH)
     OUT_DIR = Path(pipeline_utils.get_output_dir(INPUT_ND2_PTH))
-    VAL_DIR = OUT_DIR / 'validation'
+    VAL_DIR = Path(val_dir) if val_dir else OUT_DIR / 'validation'
     VAL_DIR.mkdir(parents=True, exist_ok=True)
+
+    if movies_only:
+        print('=' * 80, flush=True)
+        print(f'dataset    : {Path(INPUT_ND2_PTH).name}', flush=True)
+        print(f'OUT_DIR    : {OUT_DIR}', flush=True)
+        print(f'VAL_DIR    : {VAL_DIR}', flush=True)
+        print(f'workers    : {N_WORKERS}', flush=True)
+        print('=' * 80, flush=True)
+        return run_movies_only()
 
     date_str = Path(INPUT_ND2_PTH).stem.split('_')[0].split('-')[1]
     date_obj = datetime.strptime(date_str, '%Y%m%d')
@@ -1092,7 +1216,7 @@ def run(nd2_path: str, stack_length: int = 41,
     print(f'raw nd2    : {"found" if HAVE_ND2 else "NOT found (raw comparisons skipped)"}', flush=True)
     print(f'num volumes: {num_frames}   z-slices kept: {N_KEEP}  (z2keep={z2keep})', flush=True)
     print(f'skimage    : {HAVE_SKIMAGE}   opencv: {cv2.__version__}', flush=True)
-    print(f'workers    : {N_WORKERS}   movie range: rmax={RMAX} gmax={GMAX}', flush=True)
+    print(f'workers    : {N_WORKERS}', flush=True)
     print('=' * 80, flush=True)
 
     step0_inventory()
@@ -1115,6 +1239,7 @@ def run(nd2_path: str, stack_length: int = 41,
         ft_df = step12_finetune(fx, fm, reg)
         write_per_frame_csv(reg, ft_df)
     write_summary()
+    return 0
 
 
 def main():
@@ -1129,14 +1254,20 @@ def main():
     parser.add_argument('--noise-path',
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'noise', 'noise_111125.tif'),
                         help='Path to the noise reference tif.')
+    parser.add_argument('--movies-only', action='store_true',
+                        help='Only write the full-length registered_*.mp4 and registered_*_overlay.mp4 '
+                             'movies (no metrics/figures/summary).')
+    parser.add_argument('--val-dir', default=None,
+                        help='Write outputs here instead of <OUT_DIR>/validation (e.g. for testing).')
     args = parser.parse_args()
 
     pipeline_dir = os.path.dirname(os.path.abspath(__file__))
     if pipeline_dir not in sys.path:
         sys.path.insert(0, pipeline_dir)
 
-    run(nd2_path=args.nd2, stack_length=args.stack_length, noise_path=args.noise_path)
+    return run(nd2_path=args.nd2, stack_length=args.stack_length, noise_path=args.noise_path,
+               movies_only=args.movies_only, val_dir=args.val_dir)
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

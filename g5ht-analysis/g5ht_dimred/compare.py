@@ -69,6 +69,11 @@ def match_across(profiles: Dict[str, pd.DataFrame], reference: str) -> pd.DataFr
     return pd.DataFrame(rows)
 
 
+def run_dir(od, run):
+    from .pipeline import run_dir as _rd
+    return _rd(od, run)
+
+
 def load_summaries(targets: List[str], run: str = 'default') -> pd.DataFrame:
     """One row per dataset from <OUT_DIR>/dimred/<run>/summary.json."""
     import json
@@ -76,7 +81,7 @@ def load_summaries(targets: List[str], run: str = 'default') -> pd.DataFrame:
     rows = []
     for t in targets:
         od = out_dir_from(t)
-        p = os.path.join(od, 'dimred', run, 'summary.json')
+        p = os.path.join(run_dir(od, run), 'summary.json')
         if not os.path.exists(p):
             print(f'[compare] missing {p}')
             continue
@@ -99,7 +104,7 @@ def compare_runs(targets: List[str], run: str = 'default', method: str = 'ica') 
     profiles = {}
     for t in targets:
         od = out_dir_from(t)
-        p = os.path.join(od, 'dimred', run, f'roi_profile_{method}.csv')
+        p = os.path.join(run_dir(od, run), f'roi_profile_{method}.csv')
         if os.path.exists(p):
             profiles[os.path.basename(od)] = pd.read_csv(p, index_col=0)
     out = {'summaries': load_summaries(targets, run), 'profiles': profiles}

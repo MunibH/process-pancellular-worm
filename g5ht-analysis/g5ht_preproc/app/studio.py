@@ -39,7 +39,7 @@ from ..voxels import build_valid, primary_reason, reason_counts
 
 ANALYSIS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REASON_COLORS = ['#e6194b', '#3a3a3a', '#6b6b6b', '#e6194b', '#f58231', '#ffe119', '#911eb4',
-                 '#4363d8', '#42d4f4', '#f032e6', '#bfef45']
+                 '#4363d8', '#42d4f4', '#f032e6', '#bfef45', '#469990', '#9a6324', '#800000', '#808000']
 
 CSS = """
 :root { --bg:#ffffff; --fg:#1d1d1f; --muted:#6b6b70; --card:#f4f4f2; --line:#dedede; --acc:#2563eb; }
@@ -127,11 +127,11 @@ class Studio:
             if out in seen or not os.path.isdir(out):
                 continue
             seen.add(out)
-            summ = io.read_json(os.path.join(out, 'preprocess', 'qc', 'summary.json'), {}) or {}
+            summ = io.read_json(os.path.join(io.preprocess_dir(out), 'qc', 'summary.json'), {}) or {}
             enc = ann.resolve_encounter(out, None, use_auto=False)
             rows.append({
                 'dataset': os.path.basename(out), 'section': section[:30],
-                'registered': '✓' if os.path.exists(os.path.join(out, 'registered_finetuned.zarr')) else '',
+                'registered': '✓' if os.path.exists(os.path.join(out, f'{self.p.reg_type}.zarr')) else '',
                 'extract': '✓' if os.path.exists(io.extract_path(out)) else '',
                 'preprocessed': ('v2' if summ else ('v1' if os.path.exists(io.output_path(out)) else '')),
                 'encounter': f"{enc['frame']} ({enc['source']})" if enc['frame'] is not None else '',
@@ -284,9 +284,16 @@ def frame_images(S: Studio, t: int):
 def mask_maps(S: Studio):
     pp = S.pp
     R0 = pp.R0_pre if pp.baseline_source == 'pre_encounter' else pp.R0_pct
-    return {'tissue_frac': pp.tissue_frac, 'rfp_ref': pp.rfp_ref, 'rel_noise': pp.expected_noise,
+    from ..spatial import plane_median_floor
+    maps = {'tissue_frac': pp.tissue_frac, 'rfp_ref': pp.rfp_ref, 'rel_noise': pp.expected_noise,
             'rfp_excess': pp.rfp_excess, 'bad_sample_frac': pp.bad_sample_frac, 'sat_frac': pp.sat_frac,
-            'finite_frac': pp.finite_frac, 'r0_missing': ~(R0 > 0)}
+            'finite_frac': pp.finite_frac, 'r0_missing': ~(R0 > 0), 'snr': pp.snr_map}
+    if S.p.min_R0_frac is not None:
+        maps['r0_low'] = plane_median_floor(np.asarray(R0, np.float32), S.p.min_R0_frac)
+    if pp.has('coherence_map'):                        # outputs from before the coherence map lack it
+        maps['coherence'] = pp.coherence_map
+        maps['coherence_null95'] = pp.coherence_null95 if pp.has('coherence_null95') else None
+    return maps
 
 
 def mask_figure(S: Studio, z: int, reason: np.ndarray):
@@ -329,7 +336,7 @@ def voxel_figure(S: Studio, z, y, x, modes, lp):
         fig.add_trace(go.Scattergl(x=t, y=var['rfp'] / np.nanmedian(var['rfp']) * np.nanmedian(var['gfp']),
                                    name='RFP (scaled)', line=dict(color='#d62728', width=1)), 1, 1)
     fig.add_trace(go.Scattergl(x=t, y=pp.ratio[:, z, y, x], name='ratio (corrected)', line=dict(width=1)), 2, 1)
-    bs = pp.bad_sample[:, z, y, x]
+    bs = np.asarray(pp.bad_sample[:, z, y, x]) > 0
     if bs.any():
         fig.add_trace(go.Scattergl(x=t[bs], y=np.full(bs.sum(), np.nanmedian(pp.ratio[:, z, y, x])), mode='markers',
                                    name='RFP-flagged', marker=dict(color='red', symbol='x', size=6)), 2, 1)
@@ -444,6 +451,12 @@ def build_app(S: Studio, initial: str | None = None) -> Dash:
                         html.Label('min_finite_frac'),
                         dcc.Slider(id='m-finite', min=0, max=1, step=0.05, value=0.7),
                         html.Label('gmm_prob (0 = off)'), dcc.Slider(id='m-gmm', min=0, max=0.95, step=0.05, value=0),
+                        html.Label('min_R0_frac (R0 vs its z-plane median; 0 = off)'),
+                        dcc.Slider(id='m-r0frac', min=0, max=0.8, step=0.05, value=0.25),
+                        html.Label('min_coherence (local coherence floor; 0 = off)'),
+                        dcc.Slider(id='m-coh', min=0, max=0.8, step=0.05, value=0.15),
+                        html.Label('min_snr (low-passed / residual variance; 0 = off)'),
+                        dcc.Slider(id='m-snr', min=0, max=3, step=0.05, value=0.6),
                         html.Div(id='mask-counts', className='mono'),
                         html.Button('save thresholds to params.json', id='mask-save'),
                         html.Div(id='mask-msg', className='mono')])])]),
@@ -510,21 +523,22 @@ def _callbacks(app: Dash, S: Studio):
                   Output('sig-t', 'max'), Output('p-form', 'children'),
                   Output('m-tissue', 'value'), Output('m-noise', 'value'), Output('m-excess', 'value'),
                   Output('m-badfrac', 'value'), Output('m-finite', 'value'), Output('m-gmm', 'value'),
+                  Output('m-r0frac', 'value'), Output('m-coh', 'value'), Output('m-snr', 'value'),
                   Input('load', 'n_clicks'), State('ds', 'value'), State('token', 'data'))
     def load(_n, out_dir, tok):
         if out_dir is None:
             if S.out_dir is None:
-                return 'select a dataset', no_update, *([no_update] * 9)
+                return 'select a dataset', no_update, *([no_update] * 12)
             out_dir = S.out_dir
         try:
             msg = S.load(out_dir)
         except Exception as e:  # noqa: BLE001
-            return f'load failed: {e}', no_update, *([no_update] * 9)
+            return f'load failed: {e}', no_update, *([no_update] * 12)
         p = S.p
         zmax = (S.pp.valid_mask.shape[0] - 1) if S.pp is not None else 0
         return (msg, (tok or 0) + 1, zmax, max(S.T - 1, 1), param_inputs(p),
                 p.min_tissue_frac, p.max_rel_noise, p.rfp_excess_k, p.max_bad_sample_frac, p.min_finite_frac,
-                p.gmm_prob or 0)
+                p.gmm_prob or 0, p.min_R0_frac or 0, p.min_coherence or 0, p.min_snr or 0)
 
     # ---------------------------------------------------------------- cursor
     @app.callback(Output('cursor', 'data'),
@@ -606,13 +620,16 @@ def _callbacks(app: Dash, S: Studio):
     @app.callback(Output('mask-fig', 'figure'), Output('mask-counts', 'children'),
                   Input('token', 'data'), Input('mask-z', 'value'), Input('m-tissue', 'value'),
                   Input('m-noise', 'value'), Input('m-excess', 'value'), Input('m-badfrac', 'value'),
-                  Input('m-finite', 'value'), Input('m-gmm', 'value'))
-    def mask_tab(_tok, z, tis, noise, exc, bad, fin, gmm):
+                  Input('m-finite', 'value'), Input('m-gmm', 'value'), Input('m-r0frac', 'value'),
+                  Input('m-coh', 'value'), Input('m-snr', 'value'))
+    def mask_tab(_tok, z, tis, noise, exc, bad, fin, gmm, r0f, coh, snr):
         if _need(S):
             return _empty('load a dataset with a stage-B output'), ''
         q = PreprocParams.from_dict({**S.p.to_dict(), 'min_tissue_frac': tis, 'max_rel_noise': noise,
                                      'rfp_excess_k': exc, 'max_bad_sample_frac': bad, 'min_finite_frac': fin,
-                                     'gmm_prob': gmm or None})
+                                     'gmm_prob': gmm or None, 'min_R0_frac': r0f or None,
+                                     'min_coherence': coh or None, 'min_snr': snr or None})
+        S.p.min_R0_frac = q.min_R0_frac                 # mask_maps reads it for the R0 floor map
         valid, reason, info = build_valid(mask_maps(S), S.pp.bad_z, q)
         cnt = reason_counts(reason, S.pp.tissue_frac >= tis)
         n_t = int((S.pp.tissue_frac >= tis).sum())
@@ -624,10 +641,12 @@ def _callbacks(app: Dash, S: Studio):
     @app.callback(Output('mask-msg', 'children'), Input('mask-save', 'n_clicks'),
                   State('m-tissue', 'value'), State('m-noise', 'value'), State('m-excess', 'value'),
                   State('m-badfrac', 'value'), State('m-finite', 'value'), State('m-gmm', 'value'),
+                  State('m-r0frac', 'value'), State('m-coh', 'value'), State('m-snr', 'value'),
                   prevent_initial_call=True)
-    def mask_save(_n, tis, noise, exc, bad, fin, gmm):
+    def mask_save(_n, tis, noise, exc, bad, fin, gmm, r0f, coh, snr):
         S.p.update(min_tissue_frac=tis, max_rel_noise=noise, rfp_excess_k=exc, max_bad_sample_frac=bad,
-                   min_finite_frac=fin, gmm_prob=gmm or None)
+                   min_finite_frac=fin, gmm_prob=gmm or None, min_R0_frac=r0f or None,
+                   min_coherence=coh or None, min_snr=snr or None)
         return f'saved -> {save_dataset_params(S.out_dir, S.p)}. Re-run stage B to apply.'
 
     # ---------------------------------------------------------------- signals tab

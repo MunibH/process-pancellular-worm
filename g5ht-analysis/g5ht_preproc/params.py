@@ -31,13 +31,24 @@ EXCL = {
     'no_baseline': 1 << 7,        # not enough good samples in the baseline window
     'bad_zplane': 1 << 8,         # whole z-plane chronically mis-registered
     'small_component': 1 << 9,    # removed by connected-component cleanup
+    'low_baseline': 1 << 10,      # regional R0 far below its z-plane level (dR/R0 ill-conditioned)
+    'incoherent': 1 << 11,        # no reproducible co-variation with its spatial surroundings (noise-only)
+    'low_snr': 1 << 12,           # low-passed variance barely above the high-frequency noise floor
+    'reg_noisy': 1 << 13,         # registration noise: RFP noise >> model, or most fast GFP variance is nuisance
 }
 # per-frame bad reasons (uint8 bitfield in ``bad_reason_t``)
 FRAME_BAD = {
     'manual': 1 << 0,             # listed by the user (metadata.json / annotations.json)
     'zncc': 1 << 1,               # too many z-planes with outlying RFP ZNCC
     'intensity': 1 << 2,          # global RFP level far from its local running level
-    'missing': 1 << 3,            # mostly out-of-FOV / empty frame
+    'missing': 1 << 3,            # mostly out-of-FOV / empty frame (or too many invalid samples)
+    'startup': 1 << 4,            # first seconds of the recording / laser-shutter transient
+}
+# per-sample flag bits (uint8 bitfield in ``bad_sample``); 0 == usable sample
+BAD_SAMPLE = {
+    'rfp_fast': 1 << 0,           # RFP jumps far from its slow level (sudden local misregistration)
+    'rfp_slow': 1 << 1,           # RFP slow level far from the voxel's own level (sustained displacement)
+    'patch': 1 << 2,              # the voxel's image patch is poorly registered (local ZNCC)
 }
 
 
@@ -45,6 +56,8 @@ FRAME_BAD = {
 class PreprocParams:
     # ---------------------------------------------------------------- source / acquisition
     reg_type: str = 'registered_finetuned'   # <OUT_DIR>/<reg_type>.zarr
+    dataset_kind: str = 'auto'               # 'auto' (from the OUT_DIR name: gfprfp/eftgfp -> control) | 'sensor' |
+                                             #   'gfp_control' (no sensor: percentile (median) baseline, control QC)
     gfp_chan: int = 0
     rfp_chan: int = 1
     fps: Optional[float] = None              # None -> zarr attr volume_rate_hz
@@ -52,9 +65,17 @@ class PreprocParams:
     # ---------------------------------------------------------------- stage A: extract
     bin_hw: int = 3                          # in-plane block binning (0.36um px -> ~1.08um, isotropic)
     min_pix_per_bin: int = 3                 # fewer valid native pixels in a bin/frame -> NaN
-    bg_percentile: float = 50.0              # background = this pct of non-zero off-worm pixels
-    bg_dilate_px: int = 10                   # dilate the anatomical mask before taking "off-worm"
+    bg_percentile: float = 50.0              # background = this pct of non-zero off-worm pixels (bg_stat='percentile')
+    bg_dilate_px: int = 10                   # 'global' mode: dilate the anatomical mask before taking "off-worm"
     bg_smooth_s: float = 10.0                # running-median smoothing of background traces
+    bg_stat: str = 'trimmed_mean'            # 'trimmed_mean' (10-90%; no integer-median bias) | 'percentile'
+    bg_mode: str = 'ap'                      # 'ap': background as a function of x (A-P) from an annulus next to
+                                             #   the tissue (haze gradient, changes over time) | 'global' scalar
+    bg_inner_px: int = 3                     # 'ap' annulus: from this far outside the anatomical mask ...
+    bg_outer_px: int = 20                    # ... to this far
+    bg_column_px: int = 30                   # width (px) of the x-columns of the A-P background profile
+    patch_px: int = 48                       # local registration QC: patch size (native px) ...
+    patch_step_px: int = 24                  # ... and step (overlapping patches)
     tissue_prob_extract: float = 0.2         # generous GMM P(tissue) used to define bins in stage A
     sat_value: float = 4095.0                # >= this raw count counts as saturated
     ref_max_frames: int = 400                # frames (evenly strided) used for temporal-median refs
@@ -65,13 +86,25 @@ class PreprocParams:
     frame_bad_z_frac: float = 0.3            # frame bad if > this fraction of good planes flagged
     intensity_dev_max: float = 0.4           # bad frame if global RFP deviates > 40% from its local level
     missing_frac_max: float = 0.5            # frame bad if > this fraction of tissue bins missing
+    max_invalid_frac_t: float = 0.35         # frame bad if > this fraction of candidate voxels is NaN after
+                                             #   per-sample flags (catches frames next to bad runs)
+    skip_start_s: float = 3.0                # first seconds always bad (laser/shutter settling)
+    startup_check_s: float = 10.0            # ... and early frames whose global GFP/RFP is an outlier
+    startup_mad_k: float = 4.0               #   (> this many MADs from frames 10-60 s) are bad too
 
     # ---------------------------------------------------------------- stage B: voxels
     min_tissue_frac: float = 0.5             # bin must be >= this fraction tissue (stage-A mask)
     gmm_prob: Optional[float] = None         # extra binned-RFP GMM split (None: rely on the noise floor)
     max_rel_noise: float = 1.0               # max expected per-sample dR/R noise (noise model)
     rfp_excess_k: float = 4.0                # RFP excess-noise outlier: log(excess) > med + k*MAD
-    sample_z_k: float = 5.0                  # per-sample RFP misregistration |z| threshold
+    rfp_excess_max: Optional[float] = 1.5    # 'reg_noisy': measured RFP noise > this x the model (None disables)
+    max_nuisance_frac: Optional[float] = 0.5 # 'reg_noisy': > this fraction of fast GFP variance is nuisance
+                                             #   (regress_local / regress_rfp_modes only)
+    sample_z_k: float = 4.0                  # per-sample RFP misregistration |z| threshold (vs measured noise)
+    patch_zncc_floor: Optional[float] = 0.90 # sample bad if its patch ZNCC < this (None disables patch flags) ...
+    patch_zncc_mad_k: float = 4.0            # ... or < patch median - k x (upper-tail MAD: the clean side, so a
+                                             #   long misregistered stretch cannot inflate its own threshold)
+    max_patch_bad_frac: float = 0.5          # voxel excluded if more of its samples are patch-flagged
     rfp_slow_dev_max: float = 0.3            # flag samples whose slow RFP level deviates > 30%
     rfp_slow_hz: float = 1 / 60.0            # cutoff defining the 'slow' RFP level
     max_bad_sample_frac: float = 0.2         # voxel excluded if more of its samples are flagged
@@ -79,14 +112,46 @@ class PreprocParams:
     min_finite_frac: float = 0.7             # voxel excluded if fewer finite samples
     keep_largest_component: bool = False     # True drops every disconnected piece but the largest
     min_component_voxels: int = 20           # despeckle: drop 3-D components smaller than this
+    # informative-voxel criteria (signal-based; None disables each)
+    min_R0_frac: Optional[float] = 0.25      # exclude if R0 < this x median R0 of its z-plane ('low_baseline')
+    min_coherence: Optional[float] = 0.15    # hard floor on local coherence r ('incoherent'); the null95 also applies
+    coherence_ring: Tuple[int, int] = (2, 1) # (outer, inner) Chebyshev ring of neighbours for the coherence map
+    coherence_null_draws: int = 20           # circular-shift null draws per z-plane (recorded in meta; 0 = skip)
+    coherence_use_null: bool = False         # also threshold at the null's 95th pct (inflated by slow/periodic
+                                             #   signals shared across voxels, so off by default)
+    min_snr: Optional[float] = 0.6           # exclude if snr_map < this ('low_snr'; white noise gives ~0.47)
+    null_roi: str = 'procorpus'              # negative-control region (no 5-HT release sites) from roi.tif ...
+    null_ref_roi: str = 'metacorpus'         # ... plus tissue anterior of this ROI's edge; QC gate only
 
     # ---------------------------------------------------------------- stage B: signal
-    correction: str = 'ratio'                # 'ratio' | 'ratio_static' | 'regress'
-    regress_hp_hz: float = 0.05              # 'regress': high-pass for the GFP-on-RFP artifact fit
-    bleach: str = 'none'                     # 'none' | 'rfp' | 'gfp' | 'both'
+    correction: str = 'regress_rfp_modes'    # 'ratio' | 'ratio_static' | 'regress' | 'regress_local' |
+                                             #   'regress_rfp_modes' (regress_local + the top temporal modes of
+                                             #   the whole-worm RFP as shared nuisance regressors). Benchmarks on a
+                                             #   GFP control (2026-10-06/07): lowest residual and posture coupling,
+                                             #   sensor response kept within 1%.
+    rfp_modes_k: int = 8                     # number of RFP temporal modes ('regress_rfp_modes')
+    regress_hp_hz: float = 0.05              # 'regress*': high-pass for the GFP-on-nuisance fits
+    denominator: str = 'smooth'              # 'sample' (raw per-sample RFP) | 'smooth': the RELATIVE RFP
+                                             #   fluctuation R/R_ref (flagged samples removed) is smoothed with a
+                                             #   3-D Gaussian per frame and multiplied back by the voxel's own
+                                             #   level. RFP is static, so this removes its shot noise from the
+                                             #   ratio while keeping each voxel's expression and the frame-wise
+                                             #   motion/intensity term.
+    rfp_smooth_um: float = 1.5               # sigma of that Gaussian
+    bleach: str = 'none'                     # 'none' | 'rfp' | 'gfp' | 'both'. 'rfp' removes the slow rise the
+                                             #   bleaching RFP denominator adds to the ratio (worm001: 11%) but
+                                             #   leaves GFP bleaching in; a GFP fit can absorb sustained 5-HT.
     bleach_min_tau_s: float = 120.0          # bleach fit cannot be faster than this
     # baselines
-    baseline_percentile: float = 10.0        # R0_pct = this pct of the (low-passed) ratio
+    baseline_space: str = 'group'            # 'voxel' (per-voxel R0) | 'local' (per-voxel R0 map smoothed over
+                                             #   neighbours) | 'group' (the percentile is taken on the spatially
+                                             #   pooled, dimensionless ratio and scaled by each voxel's own level,
+                                             #   then the map is smoothed: a low percentile of a noisy per-voxel
+                                             #   trace is biased low by ~1.3 sigma, 45% on the GFP control)
+    baseline_smooth_um: float = 2.0          # sigma of the R0-map Gaussian for 'local' / 'group'
+    baseline_group_um: float = 4.0           # in-plane pooling sigma for 'group'
+    baseline_source: str = 'auto'            # 'auto' (pre-encounter window when available) | 'pre' | 'percentile'
+    baseline_percentile: float = 10.0        # R0_pct = this pct of the (low-passed) ratio (controls: 50)
     pre_encounter_guard_s: float = 30.0      # baseline ends this long before the encounter...
     min_guard_s: float = 5.0                 # ...shrinking down to this if needed
     min_baseline_s: float = 10.0             # minimum good baseline duration
@@ -132,10 +197,22 @@ class PreprocParams:
         return self
 
     def validate(self) -> None:
-        if self.correction not in ('ratio', 'ratio_static', 'regress'):
-            raise ValueError(f'correction must be ratio/ratio_static/regress, got {self.correction!r}')
+        if self.correction not in ('ratio', 'ratio_static', 'regress', 'regress_local', 'regress_rfp_modes', 'gfp_nuisance'):
+            raise ValueError(f'correction must be ratio/ratio_static/regress/regress_local/regress_rfp_modes/gfp_nuisance, got {self.correction!r}')
+        if self.bg_mode not in ('ap', 'global'):
+            raise ValueError(f'bg_mode must be ap/global, got {self.bg_mode!r}')
+        if self.bg_stat not in ('trimmed_mean', 'percentile'):
+            raise ValueError(f'bg_stat must be trimmed_mean/percentile, got {self.bg_stat!r}')
         if self.bleach not in ('none', 'rfp', 'gfp', 'both'):
             raise ValueError(f'bleach must be none/rfp/gfp/both, got {self.bleach!r}')
+        if self.denominator not in ('sample', 'smooth'):
+            raise ValueError(f'denominator must be sample/smooth, got {self.denominator!r}')
+        if self.baseline_space not in ('voxel', 'local', 'group'):
+            raise ValueError(f'baseline_space must be voxel/local/group, got {self.baseline_space!r}')
+        if self.baseline_source not in ('auto', 'pre', 'percentile'):
+            raise ValueError(f'baseline_source must be auto/pre/percentile, got {self.baseline_source!r}')
+        if self.dataset_kind not in ('auto', 'sensor', 'gfp_control'):
+            raise ValueError(f'dataset_kind must be auto/sensor/gfp_control, got {self.dataset_kind!r}')
         if self.bin_hw < 1:
             raise ValueError('bin_hw must be >= 1')
 
@@ -153,7 +230,8 @@ class PreprocParams:
 
 EXTRACT_FIELDS: Tuple[str, ...] = (
     'reg_type', 'gfp_chan', 'rfp_chan', 'bin_hw', 'min_pix_per_bin', 'bg_percentile',
-    'bg_dilate_px', 'bg_smooth_s', 'tissue_prob_extract', 'sat_value', 'ref_max_frames')
+    'bg_dilate_px', 'bg_smooth_s', 'bg_stat', 'bg_mode', 'bg_inner_px', 'bg_outer_px', 'bg_column_px',
+    'patch_px', 'patch_step_px', 'tissue_prob_extract', 'sat_value', 'ref_max_frames')
 
 
 def parse_value(text: str):
@@ -193,8 +271,24 @@ def parse_overrides(items) -> dict:
     return out
 
 
+def output_tag() -> str:
+    """Suffix of the preprocess/dimred output folders (env ``G5HT_TAG``; '' = default). Used to run an
+    alternative registration (e.g. ``reg_type='registered_elastix'`` with tag ``elastix``) into
+    ``preprocess_elastix/`` and ``dimred_elastix/`` without touching the default outputs."""
+    t = os.environ.get('G5HT_TAG', '').strip().strip('_')
+    return f'_{t}' if t else ''
+
+
 def params_path(out_dir: str) -> str:
-    return os.path.join(out_dir, 'preprocess', 'params.json')
+    return os.path.join(out_dir, 'preprocess' + output_tag(), 'params.json')
+
+
+CONTROL_TOKENS = ('gfprfp', 'eftgfp')
+
+
+def infer_dataset_kind(out_dir: str) -> str:
+    name = os.path.basename(os.path.abspath(out_dir).rstrip('/')).lower()
+    return 'gfp_control' if any(t in name for t in CONTROL_TOKENS) else 'sensor'
 
 
 def resolve_params(out_dir: Optional[str] = None, overrides: Optional[dict] = None) -> PreprocParams:
@@ -203,6 +297,17 @@ def resolve_params(out_dir: Optional[str] = None, overrides: Optional[dict] = No
     if out_dir is not None and os.path.exists(params_path(out_dir)):
         with open(params_path(out_dir)) as f:
             p = PreprocParams.from_dict(json.load(f))
+    if p.dataset_kind == 'auto' and out_dir is not None:
+        p.dataset_kind = infer_dataset_kind(out_dir)
+    if p.dataset_kind == 'gfp_control':
+        # no sensor: there is no resting level below the median, and no pre-encounter window; only fields
+        # still at their defaults are changed, so params.json / --set win
+        # ... and the informative-voxel criteria assume a signal: on a control they would select noise
+        d = PreprocParams()
+        for k, v in (('baseline_source', 'percentile'), ('baseline_percentile', 50.0),
+                     ('min_coherence', None), ('min_snr', None)):
+            if getattr(p, k) == getattr(d, k):
+                setattr(p, k, v)
     if overrides:
         p.update(**overrides)
     p.validate()

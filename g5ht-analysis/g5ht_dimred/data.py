@@ -61,6 +61,10 @@ class DimRedData:
     test_ok: Optional[np.ndarray] = None        # (T,) False within gap_s of a block edge
     epoch_ranks: Optional[Dict[str, int]] = None  # per-epoch reliable ranks (SVCA) for 'union' PCA
     voxel_qc: Dict[str, np.ndarray] = field(default_factory=dict)  # (V,) preprocessing QC maps
+    baseline_window: Optional[tuple] = None     # preprocess baseline window (start, stop) frames
+    window: str = 'all'                         # which window the fit rows describe
+    smooth_um: float = 0.0                      # spatial Gaussian sigma applied (um)
+    trend: Optional[np.ndarray] = None          # (T, V) removed slow trend when detrended (dR/R0 units)
 
     # ------------------------------------------------------------------ basic properties
     @property
@@ -185,7 +189,16 @@ class DimRedData:
                 'n_post': int((self.fit_rows & (self.epoch == 1)).sum()),
                 'encounter_frame': self.encounter_frame, 'fps': self.fps, 'grid_shape': list(self.grid_shape),
                 'voxel_um': self.voxel_um.tolist(), 'scaling': self.cfg.scaling,
-                'epoch_weighting': self.cfg.epoch_weighting, 'pool': list(self.cfg.pool)}
+                'epoch_weighting': self.cfg.epoch_weighting, 'pool': list(self.pool),
+                'smooth_um': float(self.smooth_um), 'window': self.window,
+                'detrend_s': self.cfg.detrend_s, 'baseline_window': list(self.baseline_window) if self.baseline_window else None}
+
+    @property
+    def pool(self):
+        return tuple(int(v) for v in getattr(self, '_pool', self.cfg.pool))
+
+    def epoch_seconds(self, epoch: str) -> float:
+        return float(self.epoch_rows(epoch).sum() / self.fps)
 
 
 # ======================================================================== construction
@@ -201,13 +214,81 @@ def _pool_matrix(zyx: np.ndarray, pool, w: np.ndarray):
     return P.tocsr(), uniq, inv
 
 
+def auto_pool(sigma_vox) -> tuple:
+    """Pooling that follows the smoothing scale (no information left below ~sigma)."""
+    sz, sy, sx = np.broadcast_to(np.asarray(sigma_vox, float), (3,))
+    inplane = max(sy, sx)
+    if inplane >= 3:
+        return (2 if sz >= 2 else 1, 3, 3)
+    if inplane >= 2:
+        return (2 if sz >= 2 else 1, 2, 2)
+    if inplane >= 1:
+        return (1, 2, 2)
+    return (1, 1, 1)
+
+
+_DIFF_RATIO = {}
+
+
+def diff_ratio(lowpass_hz, fps: float, n: int = 20000, seed: int = 0) -> float:
+    """std(first differences)/sqrt(2) relative to std for white noise after the preprocessing
+    low-pass (1.0 without a filter); converts ``diff_sigma`` of filtered data into in-band noise."""
+    key = (None if lowpass_hz is None else round(float(lowpass_hz), 4), round(float(fps), 4))
+    if key not in _DIFF_RATIO:
+        if lowpass_hz is None:
+            _DIFF_RATIO[key] = 1.0
+        else:
+            from g5ht_preproc.noise import diff_sigma
+            from g5ht_preproc.temporal import lowpass
+            x = np.random.default_rng(seed).normal(0, 1, (n, 4)).astype(np.float32)
+            y = lowpass(x, fps, lowpass_hz)
+            _DIFF_RATIO[key] = float(np.mean(diff_sigma(y) / np.nanstd(y, 0)))
+    return _DIFF_RATIO[key]
+
+
+def noise_from_data(Y: np.ndarray, rows: np.ndarray, lowpass_hz, fps: float) -> np.ndarray:
+    """(V,) in-band noise sigma of a (T, V) signal estimated from its own first differences on
+    the fit rows (robust MAD); used after smoothing/pooling, when a noise model propagated under
+    the independent-voxel assumption would be badly wrong."""
+    from g5ht_preproc.noise import diff_sigma
+    idx = np.flatnonzero(rows)
+    # only consecutive fit rows contribute differences
+    keep = np.r_[False, np.diff(idx) == 1]
+    Yd = Y[idx]
+    d = np.diff(Yd, axis=0)[keep[1:]]
+    with np.errstate(all='ignore'):
+        med = np.nanmedian(d, axis=0)
+        mad = np.nanmedian(np.abs(d - med), axis=0)
+    sig = (1.4826 * mad / np.sqrt(2)).astype(np.float32)
+    return (sig / diff_ratio(lowpass_hz, fps)).astype(np.float32)
+
+
+def window_rows(T: int, frame_ok, encounter_frame, fps: float, window: str, cfg: DimRedConfig) -> np.ndarray:
+    """Fit rows for an analysis window: 'all' | 'peri' | 'pre' | 'post'."""
+    rows = np.asarray(frame_ok, bool).copy()
+    if window == 'all' or encounter_frame is None:
+        return rows
+    fr = np.arange(T)
+    if window == 'post':
+        rows &= fr >= encounter_frame
+    elif window == 'pre':
+        rows &= fr < encounter_frame
+    elif window == 'peri':
+        a, b = cfg.peri_s
+        rows &= (fr >= encounter_frame + int(round(a * fps))) & (fr < encounter_frame + int(round(b * fps)))
+    else:
+        raise ValueError(f'unknown window {window!r}')
+    return rows
+
+
 def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, frame_ok: np.ndarray,
                 encounter_frame: Optional[int], noise_map: np.ndarray, weight_map: np.ndarray,
                 cfg: Optional[DimRedConfig] = None, voxel_um=(1.08, 1.08, 1.08), lowpass_hz=None,
                 roi_grid: Optional[np.ndarray] = None, roi_names=None, anat=None, qc=None,
                 behavior=None, name='dataset', out_dir=None, voxel_qc_maps=None,
-                tissue_grid: Optional[np.ndarray] = None) -> DimRedData:
-    """Build DimRedData from in-memory arrays (used by from_preprocessed and by tests).
+                tissue_grid: Optional[np.ndarray] = None, smooth_um: Optional[float] = None,
+                pool=None, baseline_window=None, n_jobs: int = 8, verbose: bool = False) -> DimRedData:
+    """Build DimRedData from in-memory arrays (used by from_preprocessed, the scale sweep and tests).
 
     Args:
         Y4: (T, Z, H, W) signal (dR/R0), NaN = invalid.
@@ -215,32 +296,94 @@ def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, 
         noise_map: (Z, H, W) per-sample high-frequency noise sigma (dRR0 - dRR0_filtered).
         lowpass_hz: cutoff of the signal's low-pass (None = unfiltered); converts the
             high-frequency noise sigma into the noise remaining in the fitted band.
+        smooth_um: NaN-aware 3-D Gaussian sigma (um) applied to every frame before pooling
+            (None -> cfg.smooth_um or 0). pool: override of cfg.pool / auto pooling.
+        baseline_window: preprocess (start, stop) frames of the baseline (for coding directions).
     """
     cfg = cfg or DimRedConfig()
+    from g5ht_preproc.spatial import nan_gaussian, sigma_vox
     from g5ht_preproc.temporal import interpolate_gaps
 
     T = Y4.shape[0]
+    vox = np.asarray(voxel_um, float)
+    grid = tuple(valid.shape)
+    sig_um = float(cfg.smooth_um or 0.0) if smooth_um is None else float(smooth_um)
+    svox = sigma_vox(sig_um, vox) if sig_um > 0 else np.zeros(3)
+    log = print if verbose else (lambda *a, **k: None)
+
+    # ---- spatial smoothing (per frame; invalid voxels stay NaN and never contribute)
+    smoothed = bool((svox > 0).any())
+    if smoothed:
+        from concurrent.futures import ThreadPoolExecutor
+        Ys = np.empty(Y4.shape, np.float32)
+        inval = ~np.asarray(valid, bool)
+
+        def _sm(t0):
+            for t in range(t0, min(T, t0 + 16)):
+                fr = nan_gaussian(np.asarray(Y4[t], np.float32), svox, 0.3)
+                fr[inval] = np.nan
+                Ys[t] = fr
+        with ThreadPoolExecutor(max_workers=max(1, n_jobs)) as ex:
+            list(ex.map(_sm, range(0, T, 16)))
+        Y4 = Ys
+        del Ys
+        log(f'[dimred] smoothed sigma={sig_um:g} um (vox {np.round(svox, 2).tolist()})')
+
+    # ---- pooling choice
+    if pool is None:
+        pool = tuple(cfg.pool)
+        if cfg.auto_pool and smoothed and tuple(cfg.pool) == (1, 1, 1):
+            pool = auto_pool(svox)
+    pool = tuple(int(v) for v in pool)
+
     zyx = np.argwhere(valid)
     Y = Y4[:, valid].astype(np.float32)                      # (T, V)
     noise = np.asarray(noise_map)[valid].astype(np.float32)
     wvox = np.asarray(weight_map)[valid].astype(np.float32)
-    rows = np.asarray(frame_ok, bool).copy()
-    if cfg.window in ('pre', 'post') and encounter_frame is not None:
-        ep = np.arange(T) >= encounter_frame
-        rows &= ep if cfg.window == 'post' else ~ep
+    rows = window_rows(T, frame_ok, encounter_frame, fps, cfg.window, cfg)
     # voxel coverage on fit rows
     fin = np.isfinite(Y[rows]).mean(0) if rows.any() else np.zeros(Y.shape[1])
     keep = fin >= cfg.min_finite
+    vqc_all = {k: np.asarray(m)[valid].astype(np.float32) for k, m in (voxel_qc_maps or {}).items()}
+    if cfg.min_coherence is not None and 'coherence' in vqc_all:
+        keep &= vqc_all['coherence'] >= cfg.min_coherence
+    if cfg.min_snr is not None and 'snr_map' in vqc_all:
+        keep &= vqc_all['snr_map'] >= cfg.min_snr
+    for key, thr in (('rfp_excess', cfg.max_rfp_excess), ('patch_bad_frac', cfg.max_patch_bad_frac),
+                     ('nuisance_var_frac', cfg.max_nuisance_frac)):
+        if thr is not None and key in vqc_all:
+            keep &= ~(vqc_all[key] > thr)
+    # posture coupling per voxel (max |r| of the high-passed trace with the posture PCs): a QC map, and an
+    # optional cut; computed on the fit rows before pooling
+    pcs = (behavior or {}).get('posture_pc')
+    if pcs is not None and np.ndim(pcs) == 2 and rows.sum() > 30:
+        from g5ht_preproc.temporal import highpass
+        Yh = highpass(np.where(rows[:, None], Y, np.nan).astype(np.float32), fps, 1 / 60.0)
+        Ph = highpass(np.where(rows[:, None], np.asarray(pcs, np.float32)[:T], np.nan), fps, 1 / 60.0)
+        okp = np.isfinite(Ph).all(1) & rows
+        with np.errstate(all='ignore'):
+            Yc = np.where(np.isfinite(Yh[okp]), Yh[okp], 0.0)
+            Yc = Yc - Yc.mean(0)
+            Pc = Ph[okp] - Ph[okp].mean(0)
+            num = Pc.T @ Yc                                                  # (4, V)
+            den = np.sqrt((Pc ** 2).sum(0))[:, None] * np.sqrt((Yc ** 2).sum(0))[None]
+            vqc_all['posture_r'] = np.nanmax(np.abs(num / np.maximum(den, 1e-12)), axis=0).astype(np.float32)
+        if cfg.max_posture_r is not None:
+            keep &= ~(vqc_all['posture_r'] > cfg.max_posture_r)
+    log(f'[dimred] voxel selection: {int(keep.sum())} / {len(keep)} valid voxels kept'
+        + (f' (coherence >= {cfg.min_coherence})' if cfg.min_coherence is not None else '')
+        + (f' (snr >= {cfg.min_snr})' if cfg.min_snr is not None else '')
+        + ''.join(f' ({k} <= {v})' for k, v in (('rfp_excess', cfg.max_rfp_excess), ('patch_bad_frac', cfg.max_patch_bad_frac),
+                                              ('nuisance', cfg.max_nuisance_frac), ('posture_r', cfg.max_posture_r)) if v is not None))
     Y, zyx, noise, wvox = Y[:, keep], zyx[keep], noise[keep], wvox[keep]
-    vqc = {k: np.asarray(m)[valid][keep].astype(np.float32) for k, m in (voxel_qc_maps or {}).items()}
+    vqc = {k: v[keep] for k, v in vqc_all.items()}
     roi_v = roi_grid[tuple(zyx.T)] if roi_grid is not None else None
-    grid = tuple(valid.shape)
-    vox = np.asarray(voxel_um, float)
+    tissue_full = (np.asarray(tissue_grid, bool) if tissue_grid is not None else np.zeros(grid, bool)) | valid
 
     # ---- optional pooling (weighted by preprocessing noise weights)
-    if tuple(cfg.pool) != (1, 1, 1):
+    if pool != (1, 1, 1):
         wts = np.where(np.isfinite(wvox) & (wvox > 0), wvox, 1.0)
-        P, uniq, inv = _pool_matrix(zyx, cfg.pool, wts)
+        P, uniq, inv = _pool_matrix(zyx, pool, wts)
         vqc = {k: np.asarray(v @ P).ravel().astype(np.float32) for k, v in vqc.items()}
         Yz = np.where(np.isfinite(Y), Y, 0.0)
         Wf = np.isfinite(Y).astype(np.float32)
@@ -262,26 +405,49 @@ def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, 
                     roi_p[j] = vals[np.argmax(cnt)]
             roi_v = roi_p
         zyx = uniq
-        pz, py, px = cfg.pool
+        pz, py, px = pool
         grid = (int(np.ceil(grid[0] / pz)), int(np.ceil(grid[1] / py)), int(np.ceil(grid[2] / px)))
-        vox = vox * np.array(cfg.pool, float)
+        vox = vox * np.array(pool, float)
         if anat is not None:
-            anat = _block_mean(anat, cfg.pool)
+            anat = _block_mean(anat, pool)
+        tissue_full = _block_mean(tissue_full.astype(np.float32), pool) > 0
+        log(f'[dimred] pooled {pool} -> {len(uniq)} voxels')
 
-    # ---- fill short NaN gaps within fit rows (filtered data has few); drop rows outside fit set
+    # ---- fill short NaN gaps within fit rows; longer gaps -> voxel mean (recorded) and frames with
+    # too many such samples leave the fit set
     Yf = Y[rows]
-    Yfill, filled = interpolate_gaps(Yf, None)
+    Yfill, filled = interpolate_gaps(Yf, max(1, int(round(cfg.max_fill_s * fps))))
     still = ~np.isfinite(Yfill)
-    if still.any():                                          # edges: column means
-        colmean = np.nanmean(Yfill, 0)
-        Yfill[still] = np.take(colmean, np.nonzero(still)[1])
+    if still.any():
+        frac_row = still.mean(1)
+        bad_rows = frac_row > 0.2
+        if bad_rows.any():
+            idx_rows = np.flatnonzero(rows)
+            rows[idx_rows[bad_rows]] = False
+            Yfill, filled, still = Yfill[~bad_rows], filled[~bad_rows], still[~bad_rows]
+            log(f'[dimred] {int(bad_rows.sum())} frames dropped (> 20% unfillable samples)')
+        if still.any():
+            colmean = np.nanmean(Yfill, 0)
+            colmean = np.where(np.isfinite(colmean), colmean, 0.0)
+            Yfill[still] = np.take(colmean, np.nonzero(still)[1])
     Yout = np.full(Y.shape, np.nan, np.float32)
     Yout[rows] = Yfill
     filled_full = np.zeros(Y.shape, bool)
     filled_full[rows] = filled | still
+    del Y, Yf
+
+    # ---- optional slow detrending (running percentile over the full timeline, NaN outside rows)
+    trend = None
+    if cfg.detrend_s:
+        from g5ht_preproc.temporal import detrend_slow
+        det, trend = detrend_slow(Yout, fps, float(cfg.detrend_s), 20.0)
+        Yout = det
+        log(f'[dimred] detrended: running 20th percentile over {cfg.detrend_s:g} s removed')
 
     # ---- noise in the fitted band
-    if lowpass_hz is not None:
+    if smoothed or pool != (1, 1, 1):
+        noise_fit = noise_from_data(Yout, rows, lowpass_hz, fps) if rows.sum() > 20 else noise
+    elif lowpass_hz is not None:
         nyq = fps / 2.0
         band = lowpass_hz / max(nyq - lowpass_hz, 1e-6)
         noise_fit = noise * np.sqrt(band)
@@ -295,10 +461,12 @@ def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, 
     elif cfg.scaling == 'zscore':
         scale = np.nanstd(Yout[rows], 0)
     elif cfg.scaling == 'none':
-        scale = np.ones(Y.shape[1], np.float32)
+        scale = np.ones(Yout.shape[1], np.float32)
     else:
         raise ValueError(f'unknown scaling {cfg.scaling!r}')
-    scale = np.where(scale > 0, scale, 1.0).astype(np.float32)
+    scale = np.where(np.isfinite(scale) & (scale > 0), scale, np.nanmedian(scale)).astype(np.float32)
+    if cfg.scaling != 'none' and cfg.scale_floor_pct:
+        scale = np.maximum(scale, np.percentile(scale, cfg.scale_floor_pct)).astype(np.float32)
     center = np.nanmean(Yout[rows] / scale, 0).astype(np.float32)
 
     # ---- epochs
@@ -309,12 +477,9 @@ def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, 
             g = int(round(cfg.guard_s * fps))
             epoch[max(0, encounter_frame - g):encounter_frame + g] = EPOCH_CODES['transition']
 
-    # ---- tissue grid (for edge distances): the preprocessing tissue mask when given (the valid-voxel
-    # mask can be fragmented, which would make every voxel look like an edge voxel), else kept voxels
-    if tissue_grid is not None and tuple(cfg.pool) == (1, 1, 1):
-        tissue = np.asarray(tissue_grid, bool) | np.zeros(grid, bool)
-    else:
-        tissue = np.zeros(grid, bool)
+    # ---- tissue grid (for edge distances): the preprocessing tissue mask (the valid-voxel mask can
+    # be fragmented, which would make every voxel look like an edge voxel), pooled alongside the data
+    tissue = np.asarray(tissue_full, bool).copy()
     tissue[tuple(zyx.T)] = True
     half = checkerboard_halves(zyx, cfg.split_block, cfg.split_guard)
 
@@ -323,10 +488,35 @@ def from_arrays(Y4: np.ndarray, valid: np.ndarray, t_s: np.ndarray, fps: float, 
                    voxel_um=vox, noise_sigma=noise_fit.astype(np.float32), weight=wvox.astype(np.float32), cfg=cfg,
                    roi=roi_v, roi_names=list(roi_names or []), anat=anat, tissue=tissue, filled=filled_full,
                    qc=qc or {}, behavior=behavior or {}, name=name, out_dir=out_dir,
-                   spatial_half=half.astype(np.int8), voxel_qc=vqc)
+                   spatial_half=half.astype(np.int8), voxel_qc=vqc,
+                   baseline_window=tuple(baseline_window) if baseline_window else None, window=cfg.window,
+                   smooth_um=sig_um, trend=trend)
+    d._pool = pool
     _assign_blocks(d)
     d._init_epoch_var()
     return d
+
+
+def restrict_rows(d: DimRedData, rows: np.ndarray, window: str = 'custom') -> DimRedData:
+    """A copy of ``d`` whose fit rows are ``d.fit_rows & rows``; center, time blocks and epoch
+    variances are recomputed (they are baked into the data), the scale is kept so maps of every
+    window stay comparable."""
+    import copy
+    rows = d.fit_rows & np.asarray(rows, bool)
+    Y = np.where(rows[:, None], d.Y, np.nan).astype(np.float32)
+    center = np.nanmean(Y[rows] / d.scale, 0).astype(np.float32) if rows.any() else d.center.copy()
+    cfg = copy.copy(d.cfg)
+    cfg.window = window
+    e = DimRedData(Y=Y, fit_rows=rows, scale=d.scale, center=center, epoch=d.epoch, t_s=d.t_s, fps=d.fps,
+                   encounter_frame=d.encounter_frame, zyx=d.zyx, grid_shape=d.grid_shape, voxel_um=d.voxel_um,
+                   noise_sigma=d.noise_sigma, weight=d.weight, cfg=cfg, roi=d.roi, roi_names=d.roi_names,
+                   anat=d.anat, tissue=d.tissue, filled=d.filled, qc=d.qc, behavior=d.behavior, name=d.name,
+                   out_dir=d.out_dir, spatial_half=d.spatial_half, voxel_qc=d.voxel_qc,
+                   baseline_window=d.baseline_window, window=window, smooth_um=d.smooth_um, trend=d.trend)
+    e._pool = d.pool
+    _assign_blocks(e)
+    e._init_epoch_var()
+    return e
 
 
 def checkerboard_halves(zyx: np.ndarray, block, guard: int = 1) -> np.ndarray:
@@ -367,7 +557,7 @@ def _assign_blocks(d: DimRedData):
     block = np.full(T, -1, np.int32)
     test_ok = np.zeros(T, bool)
     b = 0
-    starts = [0] + ([d.encounter_frame] if d.encounter_frame else []) + [T]
+    starts = [0] + ([d.encounter_frame] if d.encounter_frame is not None and 0 < d.encounter_frame < T else []) + [T]
     for s, e in zip(starts[:-1], starts[1:]):
         for b0 in range(s, e, blen):
             b1 = min(b0 + blen, e)
@@ -379,9 +569,9 @@ def _assign_blocks(d: DimRedData):
     d.test_ok = test_ok & d.fit_rows
 
 
-def from_preprocessed(target: str, cfg: Optional[DimRedConfig] = None, load_behavior: bool = True,
-                      verbose: bool = True) -> DimRedData:
-    """Build DimRedData from a g5ht_preproc output (nd2 path or dataset OUT_DIR)."""
+def load_inputs(target: str, cfg: Optional[DimRedConfig] = None, load_behavior: bool = True,
+                verbose: bool = True) -> dict:
+    """Read everything dimred needs from a g5ht_preproc output (one pass over the 4-D signal)."""
     cfg = cfg or DimRedConfig()
     import g5ht_preproc  # noqa: F401
     from g5ht_preproc import io as pio
@@ -424,17 +614,34 @@ def from_preprocessed(target: str, cfg: Optional[DimRedConfig] = None, load_beha
             if vel is not None:
                 v = np.asarray(vel, float).ravel()[:len(pp.t_s)]
                 beh['velocity'] = np.concatenate([v, np.full(len(pp.t_s) - len(v), np.nan)])
+    vq = {k: getattr(pp, k) for k in ('rfp_excess', 'bad_sample_frac', 'coherence_map', 'snr_map', 'patch_bad_frac',
+                                      'nuisance_var_frac') if pp.has(k)}
+    if 'coherence_map' in vq:
+        vq['coherence'] = vq.pop('coherence_map')
+    return dict(Y4=Y4, valid=valid, t_s=pp.t_s, fps=pp.fps, frame_ok=pp.frame_ok, encounter_frame=pp.encounter_frame,
+                noise_map=pp.noise_map, weight_map=pp.weight,
+                voxel_um=tuple(pp.meta.get('voxel_size_um_zyx') or (1.08, 1.08, 1.08)), lowpass_hz=lp,
+                roi_grid=roi_grid, roi_names=roi_names, anat=pp.rfp_ref, qc=qc, behavior=beh,
+                name=os.path.basename(out_dir.rstrip('/')), out_dir=out_dir, voxel_qc_maps=vq,
+                tissue_grid=(pp.tissue_frac >= params.get('min_tissue_frac', 0.5)) if pp.has('tissue_frac') else None,
+                baseline_window=(pp.meta.get('baseline') or {}).get('window'))
 
-    d = from_arrays(Y4, valid, pp.t_s, pp.fps, pp.frame_ok, pp.encounter_frame, pp.noise_map, pp.weight,
-                    cfg=cfg, voxel_um=tuple(pp.meta.get('voxel_size_um_zyx') or (1.08, 1.08, 1.08)),
-                    lowpass_hz=lp, roi_grid=roi_grid, roi_names=roi_names, anat=pp.rfp_ref, qc=qc,
-                    behavior=beh, name=os.path.basename(out_dir.rstrip('/')), out_dir=out_dir,
-                    voxel_qc_maps={k: getattr(pp, k) for k in ('rfp_excess', 'bad_sample_frac') if pp.has(k)},
-                    tissue_grid=(pp.tissue_frac >= params.get('min_tissue_frac', 0.5)) if pp.has('tissue_frac') else None)
-    log(f'[dimred] {d.V} voxels x {int(d.fit_rows.sum())} fit frames '
-        f'(pre {int((d.fit_rows & (d.epoch == 0)).sum())}, post {int((d.fit_rows & (d.epoch == 1)).sum())}); '
-        f'scaling={cfg.scaling}, epoch_weighting={cfg.epoch_weighting}')
+
+def from_inputs(inputs: dict, cfg: Optional[DimRedConfig] = None, smooth_um: Optional[float] = None,
+                pool=None, verbose: bool = True) -> DimRedData:
+    cfg = cfg or DimRedConfig()
+    d = from_arrays(cfg=cfg, smooth_um=smooth_um, pool=pool, verbose=verbose, **inputs)
+    if verbose:
+        print(f'[dimred] {d.V} voxels x {int(d.fit_rows.sum())} fit frames '
+              f'(pre {int((d.fit_rows & (d.epoch == 0)).sum())}, post {int((d.fit_rows & (d.epoch == 1)).sum())}); '
+              f'smooth {d.smooth_um:g} um, pool {d.pool}, scaling={cfg.scaling}, epoch_weighting={cfg.epoch_weighting}')
     return d
+
+
+def from_preprocessed(target: str, cfg: Optional[DimRedConfig] = None, load_behavior: bool = True,
+                      verbose: bool = True, smooth_um: Optional[float] = None) -> DimRedData:
+    """Build DimRedData from a g5ht_preproc output (nd2 path or dataset OUT_DIR)."""
+    return from_inputs(load_inputs(target, cfg, load_behavior, verbose), cfg, smooth_um=smooth_um, verbose=verbose)
 
 
 def _roi_frac(mask_native, b, shape_zhw):
@@ -446,9 +653,25 @@ def _roi_frac(mask_native, b, shape_zhw):
 def _qc_traces(pp) -> Dict[str, np.ndarray]:
     """Per-frame preprocessing QC traces used to screen components for artifacts."""
     qc = {}
-    for k in ('global_rfp', 'global_gfp', 'missing_frac_t', 'bleach_rfp'):
+    for k, nm in (('beh_posture_head_curv', 'head_curv'), ('beh_posture_body_curv', 'body_curv'), ('beh_posture_angvel', 'angvel')):
         try:
-            qc[k] = np.asarray(getattr(pp, k), float)
+            if pp.has(k):
+                qc[nm] = np.asarray(getattr(pp, k), float)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        if pp.has('beh_posture_pc'):
+            P = np.asarray(pp.beh_posture_pc, float)
+            for i in range(min(4, P.shape[1])):
+                qc[f'posture_pc{i + 1}'] = P[:, i]
+    except Exception:  # noqa: BLE001
+        pass
+    for k in ('global_rfp', 'global_gfp', 'missing_frac_t', 'bleach_rfp', 'zncc_patch_mean_t', 'null_region_t'):
+        try:
+            if pp.has(k):
+                v = np.asarray(getattr(pp, k), float)
+                if np.isfinite(v).any():
+                    qc[k.replace('_t', '') if k.endswith('_mean_t') else k.replace('_region_t', '_region')] = v
         except Exception:  # noqa: BLE001
             pass
     try:
@@ -460,7 +683,7 @@ def _qc_traces(pp) -> Dict[str, np.ndarray]:
         if pp.has('bad_sample_frac_t'):
             qc['bad_sample_frac'] = np.asarray(pp.bad_sample_frac_t, float)
         else:                                                  # older outputs: one full read
-            bs = np.asarray(pp.array('bad_sample')[...])
+            bs = np.asarray(pp.array('bad_sample')[...]) > 0
             qc['bad_sample_frac'] = bs[:, pp.valid_mask].mean(1).astype(float)
             del bs
     except Exception:  # noqa: BLE001

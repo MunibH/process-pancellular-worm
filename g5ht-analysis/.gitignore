@@ -41,3 +41,4 @@ SCRATCH/
 *.html
 batch/logs/
 batch/scratch/
+notebooks/story_cache/

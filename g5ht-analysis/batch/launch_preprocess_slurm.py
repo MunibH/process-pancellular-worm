@@ -54,6 +54,7 @@ def main():
     parser.add_argument('--account', default=None)
     parser.add_argument('--qos', default=None)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--after', default=None, help='Slurm job id(s) to wait for (afterok; colon-separated)')
     args, pipeline_args = parser.parse_known_args()
 
     datasets = [os.path.abspath(p) for p in args.nd2] if args.nd2 else parse_section(args.datasets, args.section)
@@ -67,7 +68,7 @@ def main():
     os.makedirs(MANIFEST_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, exist_ok=True)
     tag = 'nd2' if args.nd2 else args.section
-    manifest = os.path.join(MANIFEST_DIR, f'{tag}_{datetime.now():%Y%m%d_%H%M%S}.txt')
+    manifest = os.path.join(MANIFEST_DIR, f'{tag}_{datetime.now():%Y%m%d_%H%M%S_%f}.txt')
     with open(manifest, 'w') as f:
         f.write('\n'.join(datasets) + '\n')
 
@@ -87,6 +88,8 @@ def main():
         cmd.append(f'--account={args.account}')
     if args.qos:
         cmd.append(f'--qos={args.qos}')
+    if args.after:
+        cmd.append(f'--dependency=afterok:{args.after}')
     cmd += [SUBMIT_SCRIPT, '--stages', args.stages] + pipeline_args
     print('\nsbatch command:\n  ' + ' '.join(cmd))
     if args.dry_run:

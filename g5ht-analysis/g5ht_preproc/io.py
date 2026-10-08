@@ -26,7 +26,9 @@ from .params import SCHEMA_VERSION
 
 # ------------------------------------------------------------------------- paths
 def preprocess_dir(out_dir: str) -> str:
-    return os.path.join(out_dir, 'preprocess')
+    """``<OUT_DIR>/preprocess[_<tag>]`` (tag from env ``G5HT_TAG``, see params.output_tag)."""
+    from .params import output_tag
+    return os.path.join(out_dir, 'preprocess' + output_tag())
 
 
 def extract_path(out_dir: str) -> str:
@@ -50,7 +52,7 @@ def out_dir_from(path_or_nd2: str) -> str:
         return os.path.splitext(p)[0]
     if p.endswith('.zarr'):
         d = os.path.dirname(p)
-        return os.path.dirname(d) if os.path.basename(d) == 'preprocess' else d
+        return os.path.dirname(d) if os.path.basename(d).startswith('preprocess') else d
     return p
 
 

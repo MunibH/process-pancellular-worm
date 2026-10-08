@@ -1,7 +1,13 @@
-"""Voxel validity: tissue/expression masking plus artifact-based exclusions (stage B).
+"""Voxel validity: tissue/expression masking, artifact-based exclusions and informative-voxel
+criteria (stage B).
 
-Voxels are excluded only for *artifact* reasons, never for being quiet (no SNR cut). Every excluded
-voxel records why in the ``exclude_reason`` bitfield (see ``params.EXCL``).
+Artifact reasons (tissue, expression, noise model, RFP instability, saturation, coverage, baseline)
+come first. Three *signal-based* criteria then drop voxels that cannot carry a usable dR/R0 even if
+registered perfectly: ``low_baseline`` (R0 far below its plane's level, so dR/R0 is ill-conditioned),
+``incoherent`` (the voxel does not co-vary with its spatial surroundings beyond a circular-shift
+null: noise-only) and ``low_snr`` (low-passed variance at the white-noise floor). Each is disabled
+by setting its parameter to None. Every excluded voxel records why in the ``exclude_reason``
+bitfield (see ``params.EXCL``).
 """
 from __future__ import annotations
 
@@ -53,7 +59,8 @@ def build_valid(maps: dict, bad_z: np.ndarray, p):
     Args:
         maps: dict of (Z, H, W) arrays: tissue_frac, rfp_ref, rel_noise (expected per-sample dR/R
             noise), rfp_excess, bad_sample_frac, sat_frac, finite_frac, and optionally
-            r0_missing (bool, no baseline).
+            r0_missing (bool, no baseline), r0_low (bool, regional R0 below the plane floor),
+            coherence (float r), coherence_null95 (float or (Z,) per plane), snr (float).
         bad_z: (Z,) chronically bad planes.
         p: PreprocParams.
 
@@ -85,10 +92,32 @@ def build_valid(maps: dict, bad_z: np.ndarray, p):
         reason[cand & ~(maps['rfp_excess'] <= excess_thr)] |= EXCL['rfp_unstable']
 
     reason[cand & (maps['bad_sample_frac'] > p.max_bad_sample_frac)] |= EXCL['bad_samples']
+    if maps.get('patch_bad_frac') is not None and getattr(p, 'max_patch_bad_frac', None) is not None:
+        reason[cand & (np.asarray(maps['patch_bad_frac']) > p.max_patch_bad_frac)] |= EXCL['bad_samples']
     reason[cand & (maps['sat_frac'] > p.max_sat_frac)] |= EXCL['saturated']
     reason[cand & ~(maps['finite_frac'] >= p.min_finite_frac)] |= EXCL['low_finite']
     if maps.get('r0_missing') is not None:
         reason[cand & maps['r0_missing']] |= EXCL['no_baseline']
+    # ---- informative-voxel criteria (signal based)
+    if maps.get('r0_low') is not None and getattr(p, 'min_R0_frac', None) is not None:
+        reason[cand & np.asarray(maps['r0_low'], bool)] |= EXCL['low_baseline']
+    coh = maps.get('coherence')
+    if coh is not None and getattr(p, 'min_coherence', None) is not None:
+        null = maps.get('coherence_null95') if getattr(p, 'coherence_use_null', False) else None
+        coh_thr = np.full(shape, float(p.min_coherence), np.float32)
+        if null is not None:
+            nz = np.asarray(null, float).reshape(-1)
+            nz = np.broadcast_to(nz if nz.size == shape[0] else nz[:1], (shape[0],))
+            coh_thr = np.maximum(coh_thr, np.where(np.isfinite(nz), nz, -np.inf)[:, None, None].astype(np.float32))
+        reason[cand & ~(np.asarray(coh, np.float32) >= coh_thr)] |= EXCL['incoherent']
+    if maps.get('snr') is not None and getattr(p, 'min_snr', None) is not None:
+        reason[cand & ~(np.asarray(maps['snr'], np.float32) >= p.min_snr)] |= EXCL['low_snr']
+    # ---- registration noise (RFP noise far above the shot-noise model; nuisance dominates the fast GFP)
+    if getattr(p, 'rfp_excess_max', None) is not None:
+        reason[cand & (np.asarray(maps['rfp_excess'], np.float32) > p.rfp_excess_max)] |= EXCL['reg_noisy']
+    nf = maps.get('nuisance_var_frac')
+    if nf is not None and getattr(p, 'max_nuisance_frac', None) is not None:
+        reason[cand & (np.asarray(nf, np.float32) > p.max_nuisance_frac)] |= EXCL['reg_noisy']
     if bad_z is not None and np.any(bad_z):
         reason[np.asarray(bad_z, bool)] |= EXCL['bad_zplane']
 
