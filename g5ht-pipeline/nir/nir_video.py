@@ -56,80 +56,195 @@ def _draw_spline(splines, k, ax):
     ax.plot(spl[0, 1], spl[0, 0], 'bo', markersize=6)   # head or first point
     ax.plot(spl[-1, 1], spl[-1, 0], 'ro', markersize=6)  # tail or last point
 
+# def make_nir_video_simple(
+#     input_h5_pth,
+#     *,
+#     rez=None, # can input rez with spline field, or loads if None
+#     out_fn=None,
+#     out_dir=None,
+#     nir_vmax=None,
+#     save_fps=20,
+#     nir_start=0,
+#     nir_stop=None,
+#     nir_step=1,
+#     max_frames=None,
+#     font_scale=0.8,
+#     font_thick=2,
+#     verbose=True,
+# ):
+#     """
+#     Build a NIR-only video from .h5 file with frame metadata overlay.
+    
+#     Overlays frame number, time in seconds, and corresponding confocal volume index.
+    
+#     Only `input_h5_pth` is strictly required. Sync is auto-located from the output 
+#     directory unless overridden.
+#     """
+    
+#     # ---- resolve paths ----
+#     if out_dir is None:
+#         out_dir = utils.get_output_dir(input_h5_pth)
+#     if out_fn is None:
+#         out_fn = os.path.join(out_dir, 'nir', 'nir_video_simple.mp4')
+
+
+#     # ---- open NIR h5 lazily ----
+#     with h5py.File(input_h5_pth, 'r') as f:
+#         nir_dset = f['img_nir']
+#         n_nir_total, H_nir, W_nir = nir_dset.shape
+        
+#         # ---- select NIR frames to render ----
+#         if nir_stop is None:
+#             nir_stop = n_nir_total
+#         nir_indices = list(range(nir_start, min(nir_stop, n_nir_total), nir_step))
+#         if max_frames is not None:
+#             nir_indices = nir_indices[:max_frames]
+#         if not nir_indices:
+#             raise ValueError("No NIR frames selected; check nir_start/stop/step.")
+        
+#         # ---- NIR normalization max ----
+#         if nir_vmax is None:
+#             sample = np.stack([nir_dset[i] for i in nir_indices[::max(1, len(nir_indices)//200)]])
+#             nir_vmax = float(np.max(sample))
+#         if nir_vmax <= 0:
+#             nir_vmax = 1.0
+        
+#         # ---- output setup (isColor=True for color output) ----
+#         os.makedirs(os.path.dirname(out_fn) or '.', exist_ok=True)
+#         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+#         out = cv2.VideoWriter(out_fn, fourcc, save_fps, (W_nir, H_nir), isColor=False)
+
+        
+#         for count, i in enumerate(nir_indices):
+#             if verbose and count % 100 == 0:
+#                 print(f'Saving frame {count} / {len(nir_indices)}  (NIR idx {i})')
+            
+#             # ---- get frame and normalize ----
+#             frame = nir_dset[i]  # lazy read
+#             frame_gray = np.clip(frame.astype(np.float32) / nir_vmax * 255, 0, 255).astype(np.uint8)
+            
+#             out.write(frame_gray)
+        
+#         out.release()
+    
+#     if verbose:
+#         print(f'Saved {len(nir_indices)} frames to: {out_fn}')
+#     return out_fn
+
+import os
+from pathlib import Path
+import h5py
+import numpy as np
+import cv2
+
 def make_nir_video_simple(
     input_h5_pth,
     *,
-    rez=None, # can input rez with spline field, or loads if None
     out_fn=None,
     out_dir=None,
+    ext="mp4",  # "mp4" or "avi"
     nir_vmax=None,
     save_fps=20,
     nir_start=0,
     nir_stop=None,
     nir_step=1,
     max_frames=None,
-    font_scale=0.8,
-    font_thick=2,
     verbose=True,
 ):
     """
-    Build a NIR-only video from .h5 file with frame metadata overlay.
-    
-    Overlays frame number, time in seconds, and corresponding confocal volume index.
-    
-    Only `input_h5_pth` is strictly required. Sync is auto-located from the output 
-    directory unless overridden.
+    Build a NIR-only video from an HDF5 file with optional frame metadata.
+
+    Parameters
+    ----------
+    input_h5_pth : str or Path
+        Path to the input .h5 file containing dataset 'img_nir'.
+    out_fn : str or Path, optional
+        Explicit output filename path. If provided, overrides `out_dir` and `ext`.
+    out_dir : str or Path, optional
+        Output directory. Defaults to utility resolving function if None.
+    ext : str, default 'mp4'
+        Video extension format: 'mp4' or 'avi'.
+    nir_vmax : float, optional
+        Maximum pixel intensity used for normalization. Auto-calculated if None.
+    save_fps : int, default 20
+        Frames per second for the output video.
+    nir_start : int, default 0
+        Start frame index.
+    nir_stop : int, optional
+        Stop frame index (exclusive). Defaults to total frame count.
+    nir_step : int, default 1
+        Step size across frames.
+    max_frames : int, optional
+        Maximum number of total frames to write.
+    verbose : bool, default True
+        Prints progress details during execution.
     """
-    
-    # ---- resolve paths ----
-    if out_dir is None:
-        out_dir = utils.get_output_dir(input_h5_pth)
+    input_h5_pth = Path(input_h5_pth)
+    ext = ext.lower().lstrip(".")
+
+    # ---- Resolve Output Path ----
     if out_fn is None:
-        out_fn = os.path.join(out_dir, 'nir', 'nir_video_simple.mp4')
+        if out_dir is None:
+            out_dir = utils.get_output_dir(input_h5_pth)
+        out_fn = Path(out_dir) / "nir" / f"nir_video_simple.{ext}"
+    else:
+        out_fn = Path(out_fn)
 
+    out_fn.parent.mkdir(parents=True, exist_ok=True)
 
-    # ---- open NIR h5 lazily ----
-    with h5py.File(input_h5_pth, 'r') as f:
-        nir_dset = f['img_nir']
+    # ---- FourCC Code Mapping ----
+    codec_map = {
+        "mp4": "mp4v",  # Alternatively 'avc1' or 'H264'
+        "avi": "MJPG",  # Alternatively 'XVID'
+    }
+    fourcc_str = codec_map.get(out_fn.suffix.lstrip(".").lower(), "MJPG" if ext == "avi" else "mp4v")
+    fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+
+    # ---- Process HDF5 Dataset ----
+    with h5py.File(input_h5_pth, "r") as f:
+        nir_dset = f["img_nir"]
         n_nir_total, H_nir, W_nir = nir_dset.shape
-        
-        # ---- select NIR frames to render ----
-        if nir_stop is None:
-            nir_stop = n_nir_total
-        nir_indices = list(range(nir_start, min(nir_stop, n_nir_total), nir_step))
+
+        # Resolve frame index range
+        stop_idx = n_nir_total if nir_stop is None else min(nir_stop, n_nir_total)
+        nir_indices = np.arange(nir_start, stop_idx, nir_step)
+
         if max_frames is not None:
             nir_indices = nir_indices[:max_frames]
-        if not nir_indices:
-            raise ValueError("No NIR frames selected; check nir_start/stop/step.")
-        
-        # ---- NIR normalization max ----
-        if nir_vmax is None:
-            sample = np.stack([nir_dset[i] for i in nir_indices[::max(1, len(nir_indices)//200)]])
-            nir_vmax = float(np.max(sample))
-        if nir_vmax <= 0:
-            nir_vmax = 1.0
-        
-        # ---- output setup (isColor=True for color output) ----
-        os.makedirs(os.path.dirname(out_fn) or '.', exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(out_fn, fourcc, save_fps, (W_nir, H_nir), isColor=False)
 
-        
-        for count, i in enumerate(nir_indices):
-            if verbose and count % 100 == 0:
-                print(f'Saving frame {count} / {len(nir_indices)}  (NIR idx {i})')
-            
-            # ---- get frame and normalize ----
-            frame = nir_dset[i]  # lazy read
-            frame_gray = np.clip(frame.astype(np.float32) / nir_vmax * 255, 0, 255).astype(np.uint8)
-            
-            out.write(frame_gray)
-        
-        out.release()
-    
+        if len(nir_indices) == 0:
+            raise ValueError("No NIR frames selected; check nir_start/stop/step.")
+
+        # Resolve normalization maximum intensity
+        if nir_vmax is None:
+            sample_stride = max(1, len(nir_indices) // 200)
+            sample_indices = nir_indices[::sample_stride]
+            sample = np.stack([nir_dset[i] for i in sample_indices])
+            nir_vmax = float(np.max(sample))
+
+        nir_vmax = max(nir_vmax, 1.0)
+
+        # Initialize VideoWriter
+        out = cv2.VideoWriter(str(out_fn), fourcc, save_fps, (W_nir, H_nir), isColor=False)
+
+        try:
+            total_frames = len(nir_indices)
+            for count, idx in enumerate(nir_indices):
+                if verbose and count % 100 == 0:
+                    print(f"Saving frame {count}/{total_frames} (NIR idx {idx})")
+
+                # Lazy read and 8-bit normalization
+                frame = nir_dset[idx]
+                frame_gray = np.clip((frame.astype(np.float32) / nir_vmax) * 255.0, 0, 255).astype(np.uint8)
+
+                out.write(frame_gray)
+        finally:
+            out.release()
+
     if verbose:
-        print(f'Saved {len(nir_indices)} frames to: {out_fn}')
-    return out_fn
+        print(f"Successfully saved {len(nir_indices)} frames to: {out_fn}")
+
+    return str(out_fn)
 
 # ---------------------------------------------------------------------------
 # nir + confocal concatenated video

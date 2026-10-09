@@ -195,7 +195,7 @@ def regression_table(D: pd.DataFrame, targets=('vel_s', 'speed', 'is_forward', '
     return pd.DataFrame(rows).set_index('behaviour')
 
 
-def find_events(D: pd.DataFrame, prominence_sd: float = 0.5, min_sep_s: float = 40.0):
+def find_events(D: pd.DataFrame, prominence_sd: float = 0.5, min_sep_s: float = 10.0):
     """Peaks and troughs of the smoothed signal: (peak indices, trough indices) into D."""
     from scipy.signal import find_peaks
     y = D.S_s.to_numpy(float)
@@ -455,8 +455,8 @@ def cycle_tuning_pooled(Ds: dict, nbins: int = 16, n_shuffle: int = 1000, figsiz
             ax.axhline(0, c='gray', lw=0.5)
         ax.set_ylabel(lab)
         ax.set_xticks(*PHASE_TICKS)
-        if i == 0:
-            ax.legend(fontsize=7)
+        # if i == 0:
+        #     ax.legend(fontsize=7)
         if col in stats.index:
             s = stats.loc[col]
             ax.set_title(f"pooled modulation {s.depth:.3g} (null95 {s.null_95:.3g}, p={s.p_shift:.3f}), "
@@ -464,14 +464,14 @@ def cycle_tuning_pooled(Ds: dict, nbins: int = 16, n_shuffle: int = 1000, figsiz
     ax = fig.add_subplot(gs[0, 2])
     for name in STATE_NAMES.values():
         mu, se, worms = pooled(f'is_{name}')
-        for y in worms.values():
-            ax.plot(ctr, y, c=STATE_COLORS[name], lw=0.7, alpha=0.4)
+        # for y in worms.values():
+        #     ax.plot(ctr, y, c=STATE_COLORS[name], lw=0.7, alpha=0.4)
         ax.fill_between(ctr, mu - se, mu + se, color=STATE_COLORS[name], alpha=0.2, lw=0)
         ax.plot(ctr, mu, c=STATE_COLORS[name], lw=2.2, label=f'{name} (p={stats.loc[f"is_{name}"].p_shift:.3f})')
     ax.set_ylim(0, 1)
     ax.set_ylabel('probability')
     ax.set_xticks(*PHASE_TICKS)
-    ax.legend(fontsize=8)
+    # ax.legend(fontsize=8)
     ax.set_title('thin = single worms, thick = pooled', fontsize=8)
     ax = fig.add_subplot(gs[1, 2], projection='polar')
     ax.set_theta_zero_location('N')
@@ -594,3 +594,86 @@ def lag_correlations(D: pd.DataFrame, max_lag_s: float = 60.0, n_shuffle: int = 
     fig.suptitle(_title(D, 'lagged correlations'), fontsize=10)
     fig.tight_layout()
     return fig, pd.DataFrame(rows).set_index(['signal', 'behaviour'])
+
+
+def state_phase_distribution(Ds, nbins: int = 16, n_boot: int = 1000, seed: int = 0, figsize=(17, 4.4)):
+    """P(phase | state): for each state, the distribution of its volumes over the cycle phase of S, so each
+    state's curve sums to 1 over phase (``cycle_tuning`` plots P(state | phase), which sums to 1 over states at
+    each phase). Dashed grey = P(phase) of all volumes: the Hilbert phase does not spend exactly equal time in each
+    bin, so a state is enriched at a phase only where its curve is above the grey one.
+
+    ``Ds``: one ``prepare`` table or {name: table} (pooled: all volumes of all worms; thin lines = single worms).
+    Band = 95% bootstrap over cycles (cycles resampled with replacement, within each worm). Returns (fig, table of
+    pooled P(phase | state), P(phase) and the enrichment ratio per bin)."""
+    import matplotlib.pyplot as plt
+    if isinstance(Ds, pd.DataFrame):
+        Ds = {'': Ds}
+    edges = np.linspace(-np.pi, np.pi, nbins + 1)
+    ctr = 0.5 * (edges[1:] + edges[:-1])
+    rng = np.random.default_rng(seed)
+    states = list(STATE_NAMES.values())
+
+    def counts(D):
+        """cycles × (all + states) × bins: volume counts per cycle, so cycles can be resampled."""
+        b = np.digitize(D.phase, edges) - 1
+        ok = (b >= 0) & (b < nbins) & np.isfinite(D.state.to_numpy())
+        cyc = D.cycle.to_numpy()[ok]
+        ucyc = np.unique(cyc)
+        out = np.zeros((ucyc.size, 1 + len(states), nbins))
+        ci = np.searchsorted(ucyc, cyc)
+        np.add.at(out, (ci, 0, b[ok]), 1)
+        for j, k in enumerate(STATE_NAMES, 1):
+            m = D.state.to_numpy()[ok] == k
+            np.add.at(out, (ci[m], j, b[ok][m]), 1)
+        return out
+
+    def norm(c):                                   # (..., 1 + states, bins) -> distributions over bins
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return c / c.sum(-1, keepdims=True)
+
+    C = {k: counts(D) for k, D in Ds.items()}
+    pooled = norm(sum(c.sum(0) for c in C.values()))
+    boot = np.array([norm(sum(c[rng.integers(0, len(c), len(c))].sum(0) for c in C.values()))
+                     for _ in range(n_boot)])
+    lo, hi = np.nanpercentile(boot, [2.5, 97.5], axis=0)
+
+    fig = plt.figure(figsize=figsize)
+    gs = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 0.9])
+    ymax = np.nanmax(hi[1:]) * 1.1
+    for j, name in enumerate(states, 1):
+        ax = fig.add_subplot(gs[0, j - 1])
+        c = STATE_COLORS[name]
+        if len(Ds) > 1:
+            for k, cw in C.items():
+                ax.plot(ctr, norm(cw.sum(0))[j], c=c, lw=0.7, alpha=0.4)
+        ax.fill_between(ctr, lo[j], hi[j], color=c, alpha=0.2, lw=0)
+        ax.plot(ctr, pooled[j], c=c, lw=2.2, label=f'P(phase | {name})')
+        ax.plot(ctr, pooled[0], c='gray', lw=1.2, ls='--', label='P(phase), all volumes')
+        n = int(sum(c_[:, j].sum() for c_ in C.values()))
+        ax.set_title(f'{name} (n = {n} volumes)', fontsize=9)
+        ax.set_xticks(*PHASE_TICKS)
+        ax.set_ylim(0, ymax)
+        if j == 1:
+            ax.set_ylabel('fraction of the state\'s volumes per bin')
+            ax.legend(fontsize=7, loc='upper left')
+    ax = fig.add_subplot(gs[0, 3], projection='polar')
+    ax.set_theta_zero_location('N')
+    ax.set_theta_direction(-1)                       # clockwise: peak (top) → decay (right) → trough → rise
+    th = np.r_[ctr, ctr[:1]]
+    for j, name in enumerate(states, 1):
+        ax.plot(th, np.r_[pooled[j], pooled[j][:1]], c=STATE_COLORS[name], lw=2, label=name)
+    ax.plot(th, np.r_[pooled[0], pooled[0][:1]], c='gray', lw=1, ls='--', label='all')
+    ax.set_xticks(np.radians([0, 90, 180, 270]))
+    ax.set_xticklabels(['peak', 'decay', 'trough', 'rise'])
+    ax.set_rlabel_position(180)
+    ax.legend(fontsize=7, loc='upper right', bbox_to_anchor=(1.35, 1.1))
+    D0 = next(iter(Ds.values()))
+    who = f'pooled over {len(Ds)} worms' if len(Ds) > 1 else ''
+    fig.suptitle(_title(D0, f'P(phase | state) {who}; band = 95% bootstrap over cycles'), fontsize=10)
+    fig.tight_layout()
+    tab = pd.DataFrame({'phase_deg': np.degrees(ctr), 'P(phase)': pooled[0]})
+    for j, name in enumerate(states, 1):
+        tab[f'P(phase|{name})'] = pooled[j]
+        with np.errstate(invalid='ignore', divide='ignore'):
+            tab[f'enrich_{name}'] = pooled[j] / pooled[0]
+    return fig, tab

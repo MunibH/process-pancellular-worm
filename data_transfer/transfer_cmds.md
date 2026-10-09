@@ -11,7 +11,7 @@ e.g. `DATA/20260626/date-20260626_strain-ISg5HT_condition-starvedpatch_worm004/v
 ```bash
 # --- local PC (MSYS) ---
 SRC=munib@orcd-login.mit.edu:/orcd/data/flavell/001/g5ht/DATA
-DST=/c/Users/munib/POSTDOC/DATA/g5ht-free_transfers
+DST=/c/Users/munib/POSTDOC/DATA/g5ht-free
 SSH="/usr/bin/ssh"
 
 DATE=20260626
@@ -221,6 +221,31 @@ rsync -avhPc -e "$SSH" \
 rsync -avhPc -m -e "$SSH" \
   --include="*/" --exclude="*.mp4" --include="validation/***" --exclude="*" \
   $SRC/$DATE/ $DST/$DATE/
+
+# all validation content and mip_blleach_corrected.mp4 and mp4 and pngs in nir/
+SRC=munib@orcd-login.mit.edu:/orcd/data/flavell/001/g5ht/DATA
+DST=/c/Users/munib/POSTDOC/DATA/g5ht-free
+SSH="/usr/bin/ssh"
+rsync -avhPc -m -e "$SSH" \
+  --include="/*/" --include="/*/*/" \
+  --include="/*/*/validation/***" \
+  --include="/*/*/mip_bleach_corrected.mp4" \
+  --include="/*/*/nir/" --include="/*/*/nir/*.mp4" --include="/*/*/nir/*.png" \
+  --exclude="*" \
+  $SRC/ $DST/
+
+# all preprocess/qc content
+SRC=munib@orcd-login.mit.edu:/orcd/data/flavell/001/g5ht/DATA
+DST=/c/Users/munib/POSTDOC/DATA/g5ht-free
+SSH="/usr/bin/ssh"
+rsync -avhPc -m -e "$SSH" \
+  --include="/*/" \
+  --include="/*/*/" \
+  --include="/*/*/*/" \
+  --include="/*/*/preprocess/qc/***" \
+  --exclude="*" \
+  "$SRC/" "$DST/"
+
 ```
 
 ---
