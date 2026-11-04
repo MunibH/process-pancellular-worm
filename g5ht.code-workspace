@@ -5,6 +5,12 @@
 		},
 		{
 			"path": "../../../../orcd/data/flavell/001/g5ht/DATA"
+		},
+		{
+			"path": "../swt_ynet_flv"
+		},
+		{
+			"path": "../../../../orcd/data/flavell/001/munib/DATA/swt_micropatch"
 		}
 	],
 	"settings": {}

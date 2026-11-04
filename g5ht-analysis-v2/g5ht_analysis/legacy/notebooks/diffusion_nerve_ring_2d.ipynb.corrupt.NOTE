@@ -1,0 +1,4 @@
+diffusion_nerve_ring_2d.ipynb is corrupted (binary garbage interleaved in the JSON) in every known copy
+(g5ht-analysis git HEAD and ~/code/g5ht-analysis). The raw bytes are kept here; json.load fails. Content, from the
+exploration of readable fragments: DiffusionFitter on a cropped, binned nerve-ring MIP with baseline subtraction and
+min-max normalisation, then 1 vs 2 source AIC. diffusion_2d.ipynb covers the same fitter on the whole worm.

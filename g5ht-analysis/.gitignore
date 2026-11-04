@@ -42,3 +42,9 @@ SCRATCH/
 batch/logs/
 batch/scratch/
 notebooks/story_cache/
+notebooks/spatiotemporal_cache/
+
+notebooks/flow_cache/
+movies/
+notebooks/norm_decode_cache/
+notebooks/neural_pde_cache/

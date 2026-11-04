@@ -1,3 +1,12 @@
+
+# 2026-11-02
+This is likely outdated, see the `README` and `GUIDE` files in `g5ht-processing/` which now holds all the data processing code
+
+Latest processing code is in `g5ht-processing/`. 
+
+Latest analysis code is in `g5ht-analysis-v2/`.
+
+
 # g5ht
 
 End-to-end processing and analysis for whole-brain **GRAB-5HT (g5ht)** confocal recordings
@@ -335,6 +344,10 @@ Plan for **about 200 GB of scratch space per recording** while it is being proce
 | `launch_register.py` | 4:00:00 | 16 | 32G | none (4 volumes x 4 threads per task, 50 volumes per task) |
 | `launch_preprocess_slurm.py` | 2:00:00 (signal only 1:00:00) | 8 | 64G (signal only 24G) | none (`ou_bcs_normal,mit_normal`) |
 | `launch_dimred_slurm.py` | 2:00:00 | 8 | 48G | none (`ou_bcs_normal,mit_normal`) |
+| `launch_norm_decode_slurm.py` | 1:00:00 (fit 2:00:00) | 4 (fit 8) | 4G (fit 16G) | none (`ou_bcs_normal,mit_normal`) |
+| `launch_spatiotemporal_slurm.py` | 2:00:00 | 4 (decode 8) | 6G (decode 16G) | none (`ou_bcs_normal,mit_normal`) |
+| `launch_flow_slurm.py` | 1:30:00 (pool 1:00:00, movie 2:00:00) | 4 (events / movie 2) | 8G (events 12G, movie 10G, pool 16G) | none (`ou_bcs_normal,mit_normal`) |
+| `launch_neural_pde_slurm.py` | 1:30:00 (synth 3:00:00, spectral / pool 0:30:00) | 4 (pool 2) | 24G (spectral / pool 16G) | h100:1 for fit / synth (`--gpus none` for CPU); spectral / pool none (`ou_bcs_normal,mit_normal`) |
 
 **Environment variables.** `G5HT_DATASETS` overrides the registry path. `G5HT_REG_PRESET` sets
 the stage 2 elastix preset (`launch.py --reg-preset` exports it). `PIPELINE_DIR`,

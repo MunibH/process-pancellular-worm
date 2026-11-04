@@ -314,6 +314,289 @@ They cover background recovery, injected misregistered frames and local jitter, 
 saturated voxels, the shared motion artifact (ratio/regress remove it), encounter changepoints,
 baselines, the pct-baseline identity, manual bad frames, and the loader round-trip.
 
+## 2-D coupling of the kymograph to locomotion (`spatiotemporal_coupling_20261024.ipynb`)
+
+Question: which features of the time × anterior-posterior kymograph K(x, t) relate to locomotion, and does any
+spatial feature carry information **beyond the A-P mean** m0(t) (the 1-D signal of
+`normalization_decoding_20261022.ipynb`)? Code: `notebooks/spatiotemporal.py` (analysis),
+`notebooks/spatiotemporal_figures.py` (figures), `run_spatiotemporal.py` (Slurm stages),
+`tests/test_spatiotemporal.py` (synthetic kymographs with a known travelling front and gating).
+
+```bash
+uv run --no-sync python batch/launch_spatiotemporal_slurm.py                # per-worm array (features + per-bin encoding), then decode
+uv run --no-sync python batch/launch_spatiotemporal_slurm.py --decode-only  # nested decoding / hazard only (minutes)
+uv run --no-sync python tests/test_spatiotemporal.py                        # ~1 min, login-node safe
+sbatch -p ou_bcs_normal,mit_normal -c 4 --mem=12G -t 1:00:00 -J g5ht_st_nb -o batch/logs/g5ht_st_nb_%j.out batch/logs/st_nb_run.sh   # execute the notebook headlessly
+```
+
+Caches in `notebooks/spatiotemporal_cache/`: `features_<worm>.npz` (spatial features, separability, gain maps,
+triggered kymographs, gating, artifact), `encode_<worm>.csv/npz` (per-bin M1 encoders), `decode.csv` + `pooled.npz`
+(nested decoding, hazard model, tuning), `rfp_zmip_<worm>.npz` (static RFP z-max in the kymograph frame, built once
+from the preprocessed zarr by `st.load_rfp_zmip`).
+
+Conventions (the notebook's glossary cell is the reference):
+* **Units.** Every amplitude is in *pooled SD*: the kymograph is divided by one scale for all 14 worms, the RMS over
+  worms of the per-worm SD of the A-P-mean trace (0.214 ΔR/R0, so 1 pooled SD ≈ a 21 % change of G/R). Per-worm
+  z-scoring would inflate the GFP controls to sensor size. `st.scale_note(P)` / `stf.unit(label, P)` put the
+  conversion on every axis. Scale-free scores (r, R², AUC, positions, times) are always reported next to a
+  scale-sensitive amplitude.
+* **Two centrings.** `K_abs` = level vs the pre-encounter baseline (extent, front, gating); `K_fluc` = fluctuation
+  about each column's own mean (every covariance / encoding / decoding analysis).
+* **Residual after the mean.** R(x, t) = K_fluc − β(x)·m0(t): what the level alone cannot rebuild (≈ SVD components
+  2+). "Space adds information" means the `mean+resid` decoder beats the dimension-matched `mean+resid_null` control.
+  All decoding feature sets are fitted and scored on the same frames of each worm (`decode_inputs` intersects the
+  finite rows after filling gaps ≤ 5 s), so Δr between sets is paired.
+* **Fit membership.** `ctrl001` (72 s) is shown in descriptive panels but is too short for the fits that need 60 s
+  lags or CV blocks (`st.EXCLUDE_FIT`); every sensor worm is in every fit.
+* **Full kymograph vs level alone (section 5b).** `feature_sets_level` builds two decoding designs of identical
+  shape (every bin × every lag): `kymo` = K_fluc, `level` = β(x)·m0(t) (`level_recon`); `--stage decode_level`
+  fits them (`decode_level.csv`), `--stage encode_level` fits the per-bin M1 encoder to the level kymograph
+  (`encode_level_<worm>.csv`); launcher: `batch/launch_spatiotemporal_slurm.py --level`. A better fit of `kymo`
+  means the part of the pattern that moves independently of the level relates to behaviour.
+* **Spatiotemporal-kernel test (`kernel_decoding_20261027.ipynb`, `notebooks/kernel_decode.py`,
+  `run_kernel_decode.py`, launcher `batch/launch_kernel_decode_slurm.py`, caches `notebooks/kernel_cache/`).**
+  The direct test of "spatiotemporal profile vs temporal profile alone": a ridge decoder with an explicit weight map
+  W(x, τ) = Bx·C·Bτᵀ (5 A-P bumps × 8 lag filters, −60 … +30 s) learned within worm (blocked CV, 60 s gaps = the
+  longest lag) for the level β(x)·m0(t) (L), a rank-1 kernel (S), the full kernel (F) and SVD-mode variants, with
+  bin-shuffle / lag-reversal controls and explicit signal-movement features; the encoding direction (behaviour →
+  every bin, rank-1 per behaviour vs full, held-out explained variance in pooled SD², scale-sensitive); a
+  fixed-weight transfer in shared units (sd_expl, cov(ŷ, y)); and a power curve from spatial coupling injected into
+  the real behaviour. Tests: `tests/test_kernel_decode.py`.
+* **Spatial-information test (`spatial_information_20261027.ipynb`, `notebooks/space_info.py`, `run_space_info.py`,
+  launcher `batch/launch_space_info_slurm.py`, caches `notebooks/space_info_cache/`).** The fresh, intuitive version of
+  the question: K = β(x)·m0(t) + R; R is decomposed into deviation modes fitted per CV fold; within-worm ridge decoders
+  of behaviour from the lagged level (`mean`), the lagged best fixed weighting (`proj`) and either plus the lagged
+  mode time courses, on identical frames (5 blocks, 60 s gaps, causal 0–60 s and full −28–60 s windows); added R² with
+  a plain shift null and a *surrogate* null that keeps the modes' relation to the level; partial-correlation maps;
+  gradient-boosting read-out; power curve by injecting mode-1 (orthogonalised to the level) into the real behaviour;
+  toy kymographs (`tests/synthetic_spatiotemporal.toy`) and the front-gated synthetic as positive controls.
+  Tests: `tests/test_space_info.py`.
+* **Persistent locomotion states (`notebooks/states.py`, `state_decoding_20261027.ipynb`).** A state is entered when the
+  per-volume velocity meets a sustained criterion (reverse < −0.005 mm/s or forward > +0.005 mm/s for ≥ 1 s; pause
+  |v| < 0.003 mm/s for ≥ 3 s) and persists until another state is entered, so bouts are stitched. `st.behaviour_table`
+  adds `state2`, `is_forward2/is_pause2/is_reverse2`, `rev_onset10`/`fwd_onset10` (an onset within 10 s, NaN while in
+  the state). The notebook compares old and new labels, shows the level around reversal onsets, and reruns the
+  state decoding with proper classifiers (`notebooks/state_glm.py`, `run_state_glm.py`, launcher
+  `batch/launch_state_glm_slurm.py --no-pool`, caches `notebooks/state_glm_cache/`): a multinomial logistic GLM for the
+  three-state ethogram and a binomial GLM for the reversal onset on the space_info features, plus an HMM (transitions
+  from the training labels, tempered GLM posteriors as emissions) that decodes the ethogram; metrics per worm (per-state
+  and macro AUC, McFadden pseudo-R², log-loss, accuracy, balanced accuracy, macro F1, Brier) and predicted ethograms.
+  Tests: `tests/test_states.py`.
+* **Presentation figures (`notebooks/pres_figures.py`, `make_presentation_figures.py` → `figures/presentation/NN_*.png|pdf`).**
+  Clean one-message figures for talks: input/output examples (kymograph, level, velocity with reversals), the
+  level-vs-pattern decomposition, the plain reversal labels (`rev_glm.label_reverse`: v < −2 µm/s, gaps < 5 s stitched),
+  reversal-triggered kymographs and level (sensor vs GFP), the drops-vs-reversals counts, the hazard vs the level's rate
+  of change, per-worm cross-validated P(reverse) with discrete predicted reversals, and the AUC summaries. Needs
+  `rev_glm_cache` (`run_rev_glm.py`); run on a compute node (`batch/logs/pres_run.sh`).
+* **Reversal GLM notebook (`reversal_glm_20261027.ipynb`, `notebooks/rev_glm.py`).** Per-worm logistic GLMs for
+  P(reverse) from the level vs the whole kymograph (lags 0 … 60 s causal, −28 … +30 s around), in-sample vs blocked CV,
+  with the presentation figures. Section 8 (`notebooks/decay_compare.py`) is model-free: decays of the level (onsets of
+  runs with dm0/dt < −0.05 pooled SD/s) followed by a reversal within 10 s vs not, their full K_fluc windows, level-free
+  residual difference maps with permutation nulls, timing and depth features. Section 9 adds the **phase of the fall**:
+  a fall runs from a peak of the smoothed level to the next trough (prominence ≥ 0.5 pooled SD, ≥ 8 s apart) and the
+  phase is the fraction of the fall completed; `dc.reversal_phase` counts reversal onsets per phase bin against the time
+  spent there (shift null), `dc.add_phase` adds the phase at decay onset to the decay tables. Run headlessly with
+  `batch/logs/rev_glm_run.sh` (fit + execute) or `batch/logs/rg_nb_only.sh` (execute only).
+* **Anatomy figure.** `stf.fig_setup_anatomy` shows worm001's static RFP z-max with the A-P axis vertical next to its
+  kymograph: nose at 0 µm (straightened-frame column 33.3), common support 0 … 141 µm in 6.5 µm coarse bins, and one
+  frame's profile defining the extent E_θ and the front x_f.
+
+## 2-D optical flow of the z-projected pattern (`flow_fields_20261026.ipynb`)
+
+Question: does the ΔR/R₀ pattern *move* in the straightened worm frame (z-projected), how fast, where to, and when
+(encounter, 5-HT rises / falls, forward / reverse onset / offset, pumping, head bends)? Code: `notebooks/flow.py`
+(preprocessing, TV-L1 flow, derived fields, events, nulls, tracers, pooling), `notebooks/flow_figures.py` (figures),
+`notebooks/flow_movies.py` (movies), `run_flow.py` (Slurm stages), `tests/test_flow.py` + `tests/synthetic_flow.py`
+(synthetic blobs with known translation / rise / widening; ≈ 2–4 min, login-node safe).
+
+```bash
+uv run --no-sync python batch/launch_flow_slurm.py                      # worm001/002/004: flow array (worm × signal) -> events -> pool + movies
+uv run --no-sync python batch/launch_flow_slurm.py --worm worm003 --sweep   # one worm, plus the lag × integration sweep
+uv run --no-sync python batch/launch_flow_slurm.py --stages events,pool,movie   # from the existing flow caches
+uv run --no-sync python tests/test_flow.py                               # synthetic recovery tests
+```
+
+Pipeline per worm and signal (`fl.run_flow_stage`): valid-voxel z-projection (`Session.projections`; `dRR0` = max z =
+the stored `zmip`, `dRR0_mean` = mean z, `gfp` / `rfp` intensity projections, `dRR0_raw` = max z without
+normalisation) → support (finite in ≥ 80 % of frames, ≥ 5 valid planes; statistics on the 3-px-eroded support) →
+NaN-aware Gaussian σ_xy = 2 px → **per-frame normalisation** (S − mean)/scale with scale = within-support SD low-passed
+at 0.1 Hz and floored at 2× the noise floor (a uniform rise of a fixed pattern violates brightness constancy and reads
+as expansion; frames at the floor are "pattern-less" and excluded) → **frame integration**: each end of a lag-k pair
+is the boxcar mean of W = k/2 frames (`fl.INTEGRATE`; the data are 0.3-Hz low-passed, so single frames 1 s apart differ
+by a sub-pixel, noise-dominated amount — the first run's k = 2 median speed equalled its noise control) → skimage TV-L1
+between the integrated frames (t, t + k) for k = 1, 2, 4, 8, 16 (**k = 8 ≈ 4.3 s, W = 4 primary**; forward + backward;
+reliable = forward-backward error < max(0.3 px, 0.5 |d|)) → µm/s (1.08 µm px, dt ≈ 0.533 s) → speed, direction,
+divergence, curl, flux S·u, continuity budget ∂S/∂t = −∇·(S u) + σ (R²_adv), A-P kymographs, state means, direction
+histograms, ROI series → **window mean** (`fl.window_mean_flow`: centred 10-s vector mean of the reliable field, its
+speed |⟨u⟩| and the directional coherence C = |⟨u⟩|/⟨|u|⟩; every arrow / streamline / HSV panel shows this field with
+arrows only where C ≥ 0.5) → noise controls: the band (flow between two noise realisations of the same integrated frame,
+same spatial correlation; lower = adjacent-window, upper = lag-k differential SD) and the **noise sequence**
+(`fl.noise_sequence`: a frame plus an AR(1) noise sequence with the data's temporal correlation, integrated / solved /
+window-averaged like the data — the null for the window-mean speed and for C) → ILK agreement at the primary lag →
+**front velocity** (`fl.front_velocity`: outward-positive normal velocity of the iso-contours v_n = (∂S/∂t)/|∇S|, 2-s
+temporal Gaussian, defined where |∇S| > 2 × noise gradient; on the raw signal it is "where a release spreads", the only
+motion a brightness change defines; on normalised signals it measures shape change only).
+
+Caches in `notebooks/flow_cache/` (`FLOW_CACHE_DIR`; ≈ 250–350 MB per worm × signal): `flow_<worm>_<signal>.npz`
+(float16 displacements per lag, packed reliability, smoothed frames, summaries incl. the window-mean / coherence block
+`wm`, kymographs, series, the `front` block), `events_<worm>.npz` (event catalogue, triggered fields with 200
+circular-shift nulls per signal × lag ∈ {2, 8} × event (+ k = 16 for encounter / rise / fall; window-mean, coherence and
+v_n fields at k = 8), sensor-vs-RFP coherence, continuity counterfactuals u_sensor / u_rfp / u_max / 0 on the mean
+projection, tracers from the encounter and the rises through the per-pair and the window-mean field), `sweep_<worm>.npz`
+(lag × W grid), `pooled.npz`. Movies in `movies/flow/` (`FLOW_MOVIE_DIR`): one full movie per worm (10 fps ≈ 5× real
+time; window-mean field, coherence-masked outlined arrows, front-velocity panel of the raw signal; `--instant` for
+per-pair arrows, `--panels ...,CURL` for curl) and clips around the encounter, rises, falls and reverse onsets;
+file names carry the lag (`flow_<worm>_k8.mp4`, `clips/clip_<worm>_<event>_<i>_k8.mp4`). The superseded v1
+per-pair (k = 2) movies are kept in `movies/flow/v1_k2/`.
+
+Conventions:
+* **Lags and integration.** k = 1 is at the solver's precision floor (≈ 0.15 px measured on worm001): real motion gives
+  a speed that is flat across k, noise a speed ∝ 1/k (`fig_speed_vs_lag`, the headline check). Each lag compares two
+  W = k/2-frame means, so the curve tests the integration itself; the sweep (`fig_sweep`) repeats it for W = 1, k/4, k/2.
+  A lag-k pair (t, t + k) is attributed to volume t + k//2 (`fl.align`) so every event / state analysis is on volume
+  indices. Figures and movies show the 10-s window-mean field; "instantaneous" / `--instant` means the per-pair field.
+* **Axes.** `d[t, 0] = dy`, `d[t, 1] = dx`; u_x > 0 = posterior-ward, u_y > 0 = down the image; curl = ∂u_y/∂x − ∂u_x/∂y
+  in image coordinates. Direction histograms and the colour wheel use 0° = posterior.
+* **Nulls everywhere.** Every sensor panel is drawn next to the RFP flow (registration), the noise control and the GFP
+  controls when run; the continuity budget is also evaluated with the RFP flow applied to the sensor signal. Never read a
+  sensor-only flow statistic as serotonin transport.
+* **Calibration.** Synthetic translation is recovered within 15° and ~25 % in speed (TV-L1 under-estimates smooth
+  Gaussian blobs by ~15 %); a widening blob gives the theoretical positive divergence; a brightening fixed pattern gives
+  spurious divergence only without normalisation.
+* **Memory.** Loading a flow cache expands ≈ 55 MB per lag plus ≈ 80 MB of front fields (`fl.load_flow(..., lags=(8,))`
+  to limit; `lags=()` keeps only summaries and the front block); the notebook loads the main worm at k = 2 and 8 and
+  other worms at the primary lag only.
+
+### Flow-method bench (`flow_methods_20261027.ipynb`, `notebooks/flow_methods.py`)
+
+Why: the TV-L1 fields look like noise. worm001 is not noise-dominated per pixel (72 % of pixels have a temporal SD above
+3× the noise, 76 % a real gradient); the change over seconds is mostly **in-place release / decay** and the true
+displacements are sub-pixel per frame, so a per-pair brightness-constancy solver explains brightening with motion and
+returns patches that change every pair. The bench runs four estimators behind one interface on worm001 and scores them
+without synthetic data. Two decisions shape everything (user, 2026-10-27):
+
+* **What is estimated: the signal.** Every estimator is weighted by a soft **signal gate** — 0 in the blue "no signal"
+  range of the display colour scale, 1 in the red range, a smooth ramp between `GATE_FRAC` = 35 % and 55 % of the
+  display range (1st … 99.7th percentile), Gaussian-feathered over 3 px so the gate edge is never a gradient. Changes in
+  the blue background never drive the flow; the red / blue boundary (a release spreading or decaying) is estimated. A
+  hard threshold is deliberately not used: a mask edge is the strongest gradient in the frame.
+* **When the arrows move: past-only fields.** Centred windows (6-frame Gaussian, 10-s vector mean) make a field that
+  *leads* the change it describes. Every estimator therefore also produces a **causal** estimate (past-only smoothing,
+  backward differences, past-only window, pair fields indexed by their last frame; `out['causal']`, look-ahead 0) and
+  that is what the montage, the kymographs and the movie draw — the arrows never precede the change and lag it by the
+  mean lag of the past-only window (≈ 2.5 s for the multi-frame fits, ≈ 7 s for the 10-s pair means; `P['lag_s']`).
+  The centred field is kept for the fit score.
+
+Estimators (`fm.METHODS`): `stlk_bc` (multi-frame Lucas–Kanade / spatiotemporal structure tensor: one least-squares fit
+of I_t + u·∇I = 0 per voxel over a 6-frame × 5-px Gaussian window, derivative σ = 1.5, closed form, no warping; full
+flow where both tensor eigenvalues exceed the noise gradient, normal flow where one does), `tvl1_gated` (the pipeline's
+TV-L1 on the gated raw frames, k = 8 / W = 4, 10-s vector mean), `farneback` (polynomial expansion on the same gated
+frames) and `kymo1d` (A-P velocity from the structure tensor of the dorsal / mid / ventral kymographs). Dropped after
+the first bench (2026-10-27): the brightness-change / transport models (no movement beyond in-place change), Horn–Schunck
+(slow, no gain), ensemble PIV, the raw front velocity, the object tracker. Every result carries `cls` (2 full, 1 normal
+/ A-P only, 0 none) and `conf`.
+
+Scores (`fm.score`, `fm.scoreboard`): **warp-fit R²** (primary) — warp raw frame t by the centred field at the pair's
+midpoint and score the prediction of raw frame t + k against "nothing moves" at k = 8, 16, judged against the same
+number for the noise sequence (± 3 SD; the centred windows contain the target, so even a smooth noise field "fits" a
+little) and for the RFP channel; **causal forecast** alongside — the past-only field at t predicting the next k frames:
+a persistence test that the apparent motion of a release (a front that stops after a few seconds) does not pass, and
+the null does not either; stability (angular change between volumes, autocorrelation, roughness), coverage, speed by
+state; pairwise cosine agreement. A method *qualifies* when its fit beats the null's fit by 3 null-SDs; ranked by fit R².
+The noise sequence: a data frame + AR(1) noise with the data's spatial correlation, ρ from the high-passed residual, σ
+from the lag-1 difference (the lag-ratio estimate of `flow.noise_sequence` saturates at 0.95 and turns the null into a
+slowly deforming random pattern that every estimator "fits").
+
+Run (worm001 only by default): `uv run --no-sync python batch/launch_flow_slurm.py --stages bench,bench-pool,bench-movie`
+(one array task per estimator, 4 CPU / 24 G; `--bench-method stlk_bc` for a subset; pool and movie wait on the array).
+Caches `notebooks/flow_cache/bench_worm001_<method>.npz` (centred and causal fields as float16, class, confidence,
+scores, the RFP and null runs, gate levels) and `bench_worm001.npz` (scoreboard, agreement, data facts, gate, the A-P
+kymographs of every field per strip — `P['kymos']` — and montage moments); movie `movies/flow/bench_worm001.mp4` +
+`clips/bench_worm001_rise_*.mp4` (2 × 2 panels, thin arrows, one scale). Figures: `fig_bench_facts`, `fig_bench_gate`,
+`fig_bench_montage`, `fig_bench_scoreboard`, `fig_bench_kymos` (the x-direction projection of every field, per strip),
+`fig_bench_stability`, `fig_bench_agreement`. The notebook only reads the caches.
+
+**Part II — `stlk_bc` on all worms (`notebooks/flow_group.py`, stage `bench-group`).** After the bench, the multi-frame
+LK field is run on worm001 / worm002 / worm004 (`--stages bench,bench-pool --bench-method stlk_bc --worm …`) and pooled:
+per worm the per-frame 1-D quantities on the active pixels (`fg.field_series`: median speed, *outward* A-P / D-V
+velocity ⟨u_x·sign(x − x_c)⟩ / ⟨u_y·sign(y − y_c)⟩ about the signal centroid — spreading > 0, contracting < 0 — net A-P /
+D-V drift, active fraction), the 1-D projections (A-P kymographs u_x(t, x) per dorsal / middle / ventral strip, D-V
+kymographs u_y(t, y) per anterior / middle / posterior third), event-triggered averages of all of these and of the
+kymographs around encounter / rise / fall / forward / reverse onsets with 200 circular-shift nulls (the scalars are
+pooled shift by shift across worms; kymographs and the event-averaged fields — `fg.event_fields`: per-pixel mean /
+median / fastest vector over the 0–20 s after each event kind — stay per worm because the A-P axis is not registered
+across animals), and the release spread (`fg.event_extent`: the flowing region |u| > 0.15 µm/s, its origin, extent
+= 90th-percentile distance from the origin, area, median speed vs τ; `fg.time_to_extent`: first τ at which the extent
+reaches 10 … 60 µm). Cache `bench_group_stlk_bc.npz` (`fg.load_group`). Figures: `fig_projections_1d` (one worm),
+`fig_group_kymos`, `fig_group_summary`, `fig_group_eta`, `fig_eta_kymo_worm`, `fig_event_quivers` (per worm), `fig_event_timeline` (worm001 rises /
+falls / encounter at −5 … +30 s, arrows coloured by speed via `quiver_speed`), `fig_flow_extent`, `fig_flow_speed`,
+`fig_speed_quiver`. Arrows are pastel green (`ff.ARROW`) with a dark outline; speed-coloured arrows use `ff.SPEED_CMAP`
+(mint → green → azure → white). Movies for every worm: `--stages bench-movie --worm worm002 …`.
+
+## Neural reaction-diffusion PDE of the z-projected movie (`neural_pde_20261028.ipynb`)
+
+Question: can release (a source R(x,y,t) ≥ 0), diffusion (D) and first-order clearance (k) explain the ΔR/R₀ movie of
+worm001 in the straightened 2-D frame, and which of D, k, λ = √(D/k) does the data actually identify? Code:
+`notebooks/neural_pde.py` (input, masked-Laplacian eigenbasis, exact exponential-integrator solver, the model ladder as
+`nn.Module`s, multiple-shooting training, blocked-CV forecasts, nulls, synthetic truths, caches),
+`notebooks/neural_pde_figures.py` (figures), `run_neural_pde.py` (Slurm stages), `batch/launch_neural_pde_slurm.py` +
+`batch/submit_neural_pde.sh` (GPU array), `tests/test_neural_pde.py` (Laplacian spectrum and mass, analytic point source,
+agreement with the ADI solver of `diffusion_utils.py`, synthetic round trip, profile minimum, null; ≈ 5 min CPU,
+login-node safe).
+
+```bash
+uv run --no-sync python batch/launch_neural_pde_slurm.py                  # minimal run on worm001: spectral, ladder, D profile, nulls, max projection, synthetic, pool
+uv run --no-sync python batch/launch_neural_pde_slurm.py --stages fit --model lowrank --signal dRR0_mean --D-fixed 150   # one fit
+uv run --no-sync python batch/launch_neural_pde_slurm.py --stages pool --after <jobid>
+uv run --no-sync python batch/launch_neural_pde_slurm.py --stages kprofile    # k profile (lowrank, D free)
+uv run --no-sync python tests/test_neural_pde.py
+```
+
+Model: ∂C/∂t = D∇²C − k(x,y)C + R(x,y,t) on the largest connected component of the flow support, zero flux at its edge,
+S_obs − b = C with b the fixed pre-encounter per-pixel mean. **Primary input = the valid-voxel z-mean** (`dRR0_mean`
+flow cache, `prep.Ss`: σ_xy = 2 px, 0.3 Hz): the column integral obeys the 2-D equation exactly for uniform D and no
+z flux, whereas the z-max is a non-linear projection with a +1 ΔR/R₀ floor (run as the secondary signal only). The
+σ = 2 px smoothing and the 0.3 Hz low-pass commute with the uniform-D / scalar-k operator, so R is the smoothed,
+low-passed release rate and no sensor time constant is fitted. Ladder (`npde.MODELS`): `decay` (D = 0, R = 0),
+`source0` (D = 0, low-rank R: in-place change), `lowrank` (D, k, Σ_j a_j(x,y) b_j(t), J = 4, smooth non-negative maps,
+TV time courses on knots every 2.1 s, source budget λ₁∫∫R; `--k-map` for a smooth k(x,y)), `neural` (softplus of a separable neural field:
+random Fourier features of (x,y) at 5–40 µm × Fourier features of t band-limited to 0.3 Hz, two 3 × 64 MLPs), `closure`
+(lowrank + a 3-layer CNN residual of (C, ∇²C); bin 2; diagnostic).
+
+Solver: eigendecomposition of the masked 5-point Neumann Laplacian (N ≈ 4556 pixels, one `eigh`, cached
+`lap_<worm>_<signal>_b<bin>.npz`) and the exact frame step c̃ ← e^{μdt} c̃ + (e^{μdt} − 1)/μ · r̃ with μ = Dλ − k:
+mass-conserving, stable for any D (explicit Euler would need ≈ 700 substeps per frame at D = 400 µm²/s), exact gradient
+in D; k maps and the closure are Strang-split around it. TF32 is disabled. Training: multiple shooting with windows of 40 frames every 10
+frames whose initial states are free parameters initialised at the observed frame and tied to it by the data term
+(starting from the noisy frame itself biases k upward), all windows in one batch, weighted MSE (1/σ² per pixel from the lag-1 noise map,
+eroded support, bad frames 0), Adam with parameter groups + cosine, 4000 steps, a monitored tenth of the windows (no early stopping).
+Held-out scoring: 5 blocks of 240 frames with 20-frame guards; from every ok frame in a block the operator forecasts
+h = 1, 5, 10, 20, 40 frames under the source rules **R0** (R = 0), **Rf** (frozen at the block edge), **Rt** (lowrank:
+b_j refit on the block by NNLS with a_j, D, k fixed), **Rn** (neural field at held-out t); increment R² with the
+persistence denominator, moving-block bootstrap CI (60 s). Profile: D fixed on `npde.D_GRID` (0 … 800 µm²/s), optional k
+profile. Nulls through the same code: `rfp`, `gfp` (not biology-free), `noise` (AR(1) sequence, `flow_methods.noise_input`,
+2 × 600 frames), `shuffle` (pixels permuted inside the domain), `reverse` (frames reversed); procorpus source fraction
+f_pro. Model-free check (`--stage spectral`, CPU): per-mode decay rate vs λ from a two-lag ratio → slope D̂, intercept
+−k̂; plus the onset lag vs distance (wave ∝ x vs diffusion ∝ x²). Synthetic truths (`--stage synth`, `npde.SYNTH_CASES`):
+compact source D = 150 / k = 0.1, broad source D = 0, compact D = 30 / k = 0.02, simulated on the worm001 domain and passed
+through σ = 2 px, 0.3 Hz and AR(1) noise with the measured σ map before fitting.
+
+Caches in `notebooks/neural_pde_cache/` (`NPDE_CACHE_DIR`; ≈ 30–60 MB per fit): `fit_<worm>_<signal>_<model>[_kmap]_D<free|value>[_k<value>]_s<seed>_b<bin>.npz`
+(full-data fit: D, k, λ, curves, a_j maps / b_j or the mean neural source, k map, ROI traces, rolling in-sample prediction
+movie (float16), per-pixel R², ∂S/∂t budget, f_pro; every fold: parameters and the scores per rule × horizon with the
+num / den series; `score_table`; synthetic fits carry `truth`), `spectral_<worm>_<signal>_b<bin>.npz`, `lap_*.npz`,
+`pool_<worm>.npz` (`table`: one row per fit, `scores`: every fold × rule × horizon; `npde.load_pool`). The notebook reads
+only these.
+
+Conventions:
+* **Nulls everywhere.** Every sensor curve is drawn next to RFP, GFP, noise, shuffle and reverse; in-sample fit quality
+  is never evidence — the held-out increment R² under a *stated* source rule is.
+* **Identifiability first.** With ~60-s falls and a 3× A-P contrast over 50 µm, expect a (D, k) ridge: quote λ, and D as a
+  bound, unless the profile has a clear optimum that the nulls lack. A low D has three readings (restricted diffusion,
+  sensor buffering, broad sources) that this movie cannot separate.
+* **Login node.** Fits run on one H100 (`--gpus=h100:1`, 1–5 min per fit, closure ≈ 10 min); the tests and the spectral
+  stage are CPU.
+
 ## Other tools
 * `uv run --no-sync python batch/launch_benchmark_slurm.py --out benchmarks/<name> --control <gfp ctrl nd2s> --sensor <nd2s>`
   (Slurm; or `python -m g5ht_preproc.benchmark` on a compute node) scores

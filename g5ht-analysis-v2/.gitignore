@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+cache/
+figures/
+movies/
+slurm/logs/
+slurm/manifests/
+.ipynb_checkpoints/
+*.egg-info/

@@ -39,6 +39,8 @@ dependencies = [
     "simplejpeg>=1.9.0",
     "jupyter>=1.1.1",
     "pyvista[jupyter]>=0.43.0",  # Use the jupyter extra
+    "cmcrameri>=1.10",
+    "cmocean>=4.0.3",
 ]
 
 [[tool.uv.index]]

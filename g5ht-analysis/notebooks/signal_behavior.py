@@ -596,7 +596,7 @@ def lag_correlations(D: pd.DataFrame, max_lag_s: float = 60.0, n_shuffle: int = 
     return fig, pd.DataFrame(rows).set_index(['signal', 'behaviour'])
 
 
-def state_phase_distribution(Ds, nbins: int = 16, n_boot: int = 1000, seed: int = 0, figsize=(17, 4.4)):
+def state_phase_distribution(Ds, nbins: int = 16, n_boot: int = 1000, seed: int = 0, plot_individuals=False, figsize=(17, 4.4)):
     """P(phase | state): for each state, the distribution of its volumes over the cycle phase of S, so each
     state's curve sums to 1 over phase (``cycle_tuning`` plots P(state | phase), which sums to 1 over states at
     each phase). Dashed grey = P(phase) of all volumes: the Hilbert phase does not spend exactly equal time in each
@@ -644,11 +644,12 @@ def state_phase_distribution(Ds, nbins: int = 16, n_boot: int = 1000, seed: int 
         ax = fig.add_subplot(gs[0, j - 1])
         c = STATE_COLORS[name]
         if len(Ds) > 1:
-            for k, cw in C.items():
-                ax.plot(ctr, norm(cw.sum(0))[j], c=c, lw=0.7, alpha=0.4)
+            if plot_individuals:
+                for k, cw in C.items():
+                    ax.plot(ctr, norm(cw.sum(0))[j], c=c, lw=0.7, alpha=0.4)
         ax.fill_between(ctr, lo[j], hi[j], color=c, alpha=0.2, lw=0)
         ax.plot(ctr, pooled[j], c=c, lw=2.2, label=f'P(phase | {name})')
-        ax.plot(ctr, pooled[0], c='gray', lw=1.2, ls='--', label='P(phase), all volumes')
+        # ax.plot(ctr, pooled[0], c='gray', lw=1.2, ls='--', label='P(phase), all volumes')
         n = int(sum(c_[:, j].sum() for c_ in C.values()))
         ax.set_title(f'{name} (n = {n} volumes)', fontsize=9)
         ax.set_xticks(*PHASE_TICKS)
