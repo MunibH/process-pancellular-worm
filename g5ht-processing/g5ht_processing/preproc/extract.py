@@ -66,7 +66,39 @@ def cache_is_current(out_dir: str, p: PreprocParams, attrs: dict) -> bool:
     m = e.meta
     return (m.get('extract_hash') == p.extract_hash()
             and m.get('source_fingerprint') == io.json_safe(io.source_fingerprint(attrs))
-            and not m.get('cropped', False))
+            and not m.get('cropped', False)
+            # caches written before the acquisition-volume grid: stale only if volumes were dropped
+            and (e.has('volume_dropped') or not _has_gaps(attrs.get('frame_indices'))))
+
+
+def _has_gaps(frame_indices) -> bool:
+    if frame_indices is None or len(frame_indices) == 0:
+        return False
+    fi = np.asarray(frame_indices, int)
+    return bool(fi[0] != 0 or np.any(np.diff(fi) != 1))
+
+
+def volume_rows(frame_indices, T: int, t_range=None):
+    """Where each source row goes on the acquisition-volume grid.
+
+    The registered zarr holds only the volumes that survived the pipeline; ``frame_indices`` gives the
+    acquisition volume number of each row. Everything indexed by volume elsewhere (NIR sync, behaviour,
+    ``qc/encounter.json``, manual bad frames) uses acquisition numbers, so the cache is written on the
+    full grid with NaN rows for dropped volumes: row index == acquisition volume.
+
+    Returns:
+        rows (T,) int positions on the grid, T_full (= last surviving volume + 1: a recording that was
+        deliberately truncated stays truncated), first acquisition volume of the grid (0 unless cropped)
+    """
+    if frame_indices is None:
+        return np.arange(T), T, 0
+    t0 = 0 if t_range is None else max(0, int(t_range[0]))
+    fi = np.asarray(list(frame_indices), int)[t0:t0 + T]
+    if fi.size != T or np.any(np.diff(fi) <= 0):
+        raise ValueError('frame_indices of the registered zarr do not match its rows (or are not increasing)')
+    base = 0 if t_range is None else int(fi[0])          # a crop (preview/test) starts its own grid
+    rows = fi - base
+    return rows, int(rows[-1]) + 1, base
 
 
 def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z_list=None,
@@ -103,6 +135,21 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     smooth = max(1, int(round(p.bg_smooth_s * fps)))
     ref_idx = np.unique(np.linspace(0, T - 1, min(T, p.ref_max_frames)).astype(int))
     bounds, centers = patch_grid(mask2d, p.patch_px, p.patch_step_px)
+    rows, T_full, vol0 = volume_rows(attrs.get('frame_indices'), T, t_range)
+    dropped = np.ones(T_full, bool)
+    dropped[rows] = False
+    if dropped.any():
+        _log(f'{int(dropped.sum())} acquisition volumes are missing from the source: written as NaN rows '
+             f'(grid of {T_full} volumes, {T} present)')
+
+    def grid(a, fill=np.nan):
+        """(T, ...) per-row array -> (T_full, ...) on the acquisition-volume grid."""
+        a = np.asarray(a)
+        if not dropped.any():
+            return a
+        out = np.full((T_full,) + a.shape[1:], fill, a.dtype)
+        out[rows] = a
+        return out
     _log(f'local registration QC: {len(bounds)} patches of {p.patch_px} px (step {p.patch_step_px}); '
          f'background mode {p.bg_mode} ({p.bg_stat})')
 
@@ -143,8 +190,8 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     out_path = io.extract_path(out_dir)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     grp = io.new_group(out_path)
-    gfp_a = io.create(grp, 'gfp', (T, Z, Hb, Wb), 'float32', chunks=(T, 1, Hb, Wb), fill=np.nan)
-    rfp_a = io.create(grp, 'rfp', (T, Z, Hb, Wb), 'float32', chunks=(T, 1, Hb, Wb), fill=np.nan)
+    gfp_a = io.create(grp, 'gfp', (T_full, Z, Hb, Wb), 'float32', chunks=(T_full, 1, Hb, Wb), fill=np.nan)
+    rfp_a = io.create(grp, 'rfp', (T_full, Z, Hb, Wb), 'float32', chunks=(T_full, 1, Hb, Wb), fill=np.nan)
 
     # ---------------------------------------------------------------- A2
     def a2(j):
@@ -152,8 +199,8 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
         g, r = _channels(raw, z, p, _bg_pixels(A[j]['bg_g'], p, W), _bg_pixels(A[j]['bg_r'], p, W))
         gb = bgm.bin_mean(g, tissue[j], b, p.min_pix_per_bin)
         rb = bgm.bin_mean(r, tissue[j], b, p.min_pix_per_bin)
-        gfp_a[:, j] = gb
-        rfp_a[:, j] = rb
+        gfp_a[:, j] = grid(gb)
+        rfp_a[:, j] = grid(rb)
         tf = bgm.bin_fraction(tissue[j], b)
         core = tf >= 0.5
         with np.errstate(all='ignore'):
@@ -168,7 +215,7 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
         B = list(ex.map(a2, range(Z)))
 
     behavior = context.load_behavior_safe(out_dir, verbose=True)
-    t_s = context.confocal_time(behavior, T, fps)
+    t_s = context.confocal_time(behavior, T_full, fps)
 
     io.put(grp, 'tissue_frac', np.stack([x['tf'] for x in B]))
     io.put(grp, 'anat_frac', bgm.bin_fraction(mask2d, b))
@@ -176,22 +223,23 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
     io.put(grp, 'rfp_ref_native', rfp_ref, chunks=(1, H, W))
     io.put(grp, 'gfp_ref_native', gfp_ref, chunks=(1, H, W))
     io.put(grp, 'tissue_native', tissue, chunks=(1, H, W))
-    io.put(grp, 'zncc_tz', np.stack([a['zncc'] for a in A], 1))
-    io.put(grp, 'zncc_patch_tz', np.stack([a['zncc_patch'] for a in A], 1).astype(np.float32))   # (T, Z, nP)
+    io.put(grp, 'zncc_tz', grid(np.stack([a['zncc'] for a in A], 1)))
+    io.put(grp, 'zncc_patch_tz', grid(np.stack([a['zncc_patch'] for a in A], 1).astype(np.float32)))   # (T, Z, nP)
     io.put(grp, 'patch_bounds', bounds.astype(np.int32))
     io.put(grp, 'patch_centers', centers.astype(np.float32))
     bgg = np.stack([a['bg_g'] for a in A], 1)
     bgr = np.stack([a['bg_r'] for a in A], 1)
     if p.bg_mode == 'ap':                                   # (T, Z, nX) profiles + their x-mean
-        io.put(grp, 'bg_gfp_txw', bgg.astype(np.float32))
-        io.put(grp, 'bg_rfp_txw', bgr.astype(np.float32))
+        io.put(grp, 'bg_gfp_txw', grid(bgg.astype(np.float32)))
+        io.put(grp, 'bg_rfp_txw', grid(bgr.astype(np.float32)))
         bgg, bgr = bgg.mean(2), bgr.mean(2)
-    io.put(grp, 'bg_gfp_tz', bgg.astype(np.float32))
-    io.put(grp, 'bg_rfp_tz', bgr.astype(np.float32))
-    io.put(grp, 'missing_native_tz', np.stack([a['miss'] for a in A], 1))
-    io.put(grp, 'gfp_med_tz', np.stack([x['gmed'] for x in B], 1))
-    io.put(grp, 'rfp_med_tz', np.stack([x['rmed'] for x in B], 1))
-    io.put(grp, 'missing_frac_tz', np.stack([x['mfrac'] for x in B], 1))
+    io.put(grp, 'bg_gfp_tz', grid(bgg.astype(np.float32)))
+    io.put(grp, 'bg_rfp_tz', grid(bgr.astype(np.float32)))
+    io.put(grp, 'missing_native_tz', grid(np.stack([a['miss'] for a in A], 1), fill=1.0))
+    io.put(grp, 'gfp_med_tz', grid(np.stack([x['gmed'] for x in B], 1)))
+    io.put(grp, 'rfp_med_tz', grid(np.stack([x['rmed'] for x in B], 1)))
+    io.put(grp, 'missing_frac_tz', grid(np.stack([x['mfrac'] for x in B], 1), fill=1.0))
+    io.put(grp, 'volume_dropped', dropped)
     io.put(grp, 't_s', t_s)
     io.put(grp, 'mask2d', mask2d)
 
@@ -201,11 +249,12 @@ def run_extract(out_dir: str, p: PreprocParams, n_jobs: int = 8, t_range=None, z
         'git_rev': context.git_rev(), 'extract_hash': p.extract_hash(),
         'extract_params': {k: getattr(p, k) for k in EXTRACT_FIELDS},
         'source_fingerprint': io.source_fingerprint(attrs), 'source_attrs': src,
-        'frame_indices': list(attrs.get('frame_indices', range(T)))[
-            (t_range or (0, T))[0]:(t_range or (0, T))[0] + T],
+        # row i of every (T, ...) array is acquisition volume frame_indices[i]; dropped volumes are NaN rows
+        'frame_indices': list(range(vol0, vol0 + T_full)), 'source_rows': [int(r) for r in rows],
+        'n_volumes_dropped': int(dropped.sum()),
         'fps': fps, 'z_index': zs, 'cropped': bool(t_range is not None or z_list is not None),
         'voxel_size_um_zyx': [Z_STEP_UM, XY_PIXEL_UM * b, XY_PIXEL_UM * b],
-        'tissue_threshold': thr, 'native_shape': [T, Zall, H, W],
+        'tissue_threshold': thr, 'native_shape': [T_full, Zall, H, W],
         'runtime_s': round(time.time() - t_start, 1),
     })
     io.commit(out_path)

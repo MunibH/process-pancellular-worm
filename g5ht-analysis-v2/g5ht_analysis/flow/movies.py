@@ -478,3 +478,178 @@ def render_bench(name: str = 'worm001', cache_dir: str = fl.CACHE_DIR, out_dir: 
             log(f'  [{name}] bench clip {lab}: {c1 - c0 + 1} frames in {time.time() - tt:.0f}s -> {p}')
             paths.append(p)
     return paths
+
+
+# ============================================================================= data | data + field, one estimator
+class SideBySideMovie:
+    """Two panels on one colour scale: left = the preprocessed frame alone (the bench input X: raw z-max ΔR/R₀,
+    NaN-aware smoothed, support only), right = the same frame with one estimator's field (default the past-only
+    ``stlk_bc`` field) where the method reports a vector (class > 0). Arrows: one reference speed for the whole movie
+    (``style['speed_pct']`` percentile of the defined speeds), length clipped at ``arrow_clip`` × it; plain pastel-green
+    arrows, or coloured by speed with ``speed_colors=True``. Strips: global signal (event markers if ``E`` is given)
+    and the per-frame median speed of the field, with a cursor. ``d`` = ``methods.load_bench(worm, method)``."""
+
+    def __init__(self, d: dict, E: dict | None = None, causal: bool = True, speed_colors: bool = False, style: dict | None = None,
+                 lim: dict | None = None, trace_span_s: float | None = None, figsize=(14, 5.4), dpi: int = 100, traces: bool = True):
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        self.d, self.E, self.causal, self.speed_colors = d, E, causal, speed_colors
+        self.st = ff._st(style)
+        self.key = str(d['key'])
+        self.X, self.ok = d['X'], d['ok']
+        self.Fd = ff.bench_field(d, causal)
+        self.vec = self.Fd['cls'] > 0
+        self.t = np.asarray(d['t'], float)
+        self.trace_span_s = trace_span_s
+        T, H, W = self.X.shape
+        self.ext = ff.extent_um(H, W)
+        self.lim = lim or dict(s_lo=float(d['s_lo']), s_hi=float(d['s_hi']),
+                               vmax=ff.bench_scale({self.key: d}, [self.key], pct=self.st['speed_pct'], causal=causal))
+        self.fig = Figure(figsize=figsize, dpi=dpi, facecolor=BG)
+        FigureCanvasAgg(self.fig)
+        hr = [1.0, 0.3, 0.3] if traces else [1.0]
+        gs = self.fig.add_gridspec(len(hr), 2, height_ratios=hr, left=0.05, right=0.9 if speed_colors else 0.935, top=0.9,
+                                   bottom=0.09 if traces else 0.03, hspace=0.3, wspace=0.03)
+        self.ax_d, self.ax_f = self.fig.add_subplot(gs[0, 0]), self.fig.add_subplot(gs[0, 1])
+        cmap = self.st['signal_cmap']
+        for ax in (self.ax_d, self.ax_f):
+            ax.set_facecolor(BG)
+            ax.set_xticks([]); ax.set_yticks([])
+            for s in ax.spines.values():
+                s.set_color(FG)
+        self.im_d = self.ax_d.imshow(np.zeros((H, W)), cmap=cmap, vmin=self.lim['s_lo'], vmax=self.lim['s_hi'], extent=self.ext)
+        self.im_f = self.ax_f.imshow(np.zeros((H, W)), cmap=cmap, vmin=self.lim['s_lo'], vmax=self.lim['s_hi'], extent=self.ext)
+        lag = float(d['causal'].get('lag_s', np.nan)) if causal and 'causal' in d else np.nan
+        self.ax_d.set_title('preprocessed ΔR/R₀ (z-max, smoothed)', color=FG, fontsize=9.5, loc='left')
+        self.ax_f.set_title(f"+ {self.key} field ({'past-only' if causal else 'centred'}"
+                            + (f', lags ≈ {lag:.1f} s' if np.isfinite(lag) else '') + ')', color=FG, fontsize=9.5, loc='left')
+        self.ax_f.apply_aspect()
+        pos = self.ax_f.get_position()                      # colour bars hug the image (its height after the aspect fix)
+        cax = self.fig.add_axes([pos.x1 + 0.008, pos.y0, 0.009, pos.height])
+        cb = self.fig.colorbar(self.im_d, cax=cax)
+        cb.ax.tick_params(colors=FG, labelsize=7)
+        cb.set_label('ΔR/R₀', color=FG, fontsize=8)
+        cb.outline.set_visible(False)
+        vmax = self.lim['vmax']
+        self.scale = self.st['arrow_um'] / max(vmax, 1e-6)
+        if speed_colors:
+            from matplotlib.cm import ScalarMappable
+            sm = ScalarMappable(cmap=self.st['speed_cmap'])
+            sm.set_clim(0, vmax)
+            cax2 = self.fig.add_axes([pos.x1 + 0.052, pos.y0, 0.009, pos.height])
+            cb2 = self.fig.colorbar(sm, cax=cax2)
+            cb2.ax.tick_params(colors=FG, labelsize=7)
+            cb2.set_label('arrow speed (µm/s)', color=FG, fontsize=8)
+            cb2.outline.set_visible(False)
+        else:
+            ff.arrow_legend(self.ax_f, vmax, self.scale, color=self.st['arrow_color'])
+        self.q = None
+        self.txt = self.fig.text(0.5, 0.965, '', color=FG, fontsize=11, ha='center', va='center', fontweight='bold')
+        self.fig.suptitle(f"{d['name']}", color=FG, fontsize=9, x=0.04, y=0.965, ha='left')
+        self.cur = []
+        if traces:
+            self._draw_traces(gs)
+
+    def _draw_traces(self, gs):
+        t, X = self.t, self.X
+        a = self.fig.add_subplot(gs[1, :])
+        b = self.fig.add_subplot(gs[2, :], sharex=a)
+        for ax in (a, b):
+            ax.set_facecolor(BG)
+            ax.tick_params(colors=FG, labelsize=8)
+            for s in ax.spines.values():
+                s.set_color(FG)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            g = np.nanmean(X[:, self.d['mask']], 1)
+            sp = np.hypot(self.Fd['u_x'], self.Fd['u_y'])
+            med = np.nanmedian(np.where(self.vec, sp, np.nan).reshape(sp.shape[0], -1), 1)
+        a.plot(t, g, c=SIG_COLOR, lw=1.0)
+        a.set_ylabel('global\nΔR/R₀', color=FG, fontsize=8)
+        a.tick_params(labelbottom=False)
+        if self.E is not None:
+            mk = {'encounter': ('w', '|'), 'rise': ('#7fdc8f', '^'), 'fall': ('#c79be0', 'v'), 'reverse_on': (fl.STATE_COLORS[-1], 'o')}
+            y = np.nanmax(g) if np.isfinite(g).any() else 1
+            for kd, (col, m) in mk.items():
+                ons = self.E['events'].get(kd, np.array([], int))
+                if ons.size:
+                    a.plot(t[ons], np.full(ons.size, y), m, color=col, ms=5, label=fl.EVENT_LABELS[kd], clip_on=False)
+            a.legend(loc='upper right', ncol=4, fontsize=7, frameon=False, labelcolor=FG)
+        b.plot(t, med, c=ff.ARROW, lw=0.9)
+        fin = med[np.isfinite(med)]
+        b.set_ylim(0, float(np.percentile(fin, 99)) * 1.1 if fin.size else 1.0)
+        b.set_ylabel('median\nspeed (µm/s)', color=FG, fontsize=8)
+        b.set_xlabel('t (s from encounter)' if self.d.get('enc') is not None else 't (s)', color=FG, fontsize=8)
+        self.cur = [ax.axvline(t[0], c='w', lw=1.0) for ax in (a, b)]
+        a.set_xlim(t[0], t[-1])
+        self.ax_sig = a
+
+    def update(self, i: int):
+        st, vmax = self.st, self.lim['vmax']
+        self.im_d.set_data(self.X[i])
+        self.im_f.set_data(self.X[i])
+        if self.q is not None:
+            self.q.remove()
+        ux, uy, m = self.Fd['u_x'][i], self.Fd['u_y'][i], self.vec[i]
+        if self.speed_colors:
+            self.q = ff.quiver_speed(self.ax_f, ux, uy, m, vmax, step=st['arrow_step'], scale=self.scale, cmap=st['speed_cmap'],
+                                     max_speed=st['arrow_clip'] * vmax, width=st['arrow_width'])
+        else:
+            self.q = ff.quiver_sub(self.ax_f, ux, uy, m, step=st['arrow_step'], scale=self.scale, color=st['arrow_color'],
+                                   width=st['arrow_width'], max_speed=st['arrow_clip'] * vmax)
+        tc = self.t[i]
+        D = self.d.get('D')
+        lab = ''
+        if D is not None and 'state' in D:
+            s_ = D['state'].iat[i]
+            lab = {1: 'forward', 0: 'pause', -1: 'reverse'}.get(s_ if np.isfinite(s_) else None, '')
+        self.txt.set_text(f't = {tc:7.1f} s    vol {i}    {lab}')
+        for c in self.cur:
+            c.set_xdata([tc, tc])
+        if self.trace_span_s is not None and self.cur:
+            h = self.trace_span_s / 2
+            self.ax_sig.set_xlim(tc - h, tc + h)
+
+    def to_array(self) -> np.ndarray:
+        self.fig.canvas.draw()
+        return np.asarray(self.fig.canvas.buffer_rgba())[..., :3].copy()
+
+
+def render_side_by_side(name: str = 'worm001', method: str = 'stlk_bc', cache_dir: str = fl.CACHE_DIR, out_dir: str = fl.MOVIE_DIR,
+                        fps: float = 10.0, t0=None, t1=None, clips: bool = False, n_clips: int = 3, quality: int = 8, log=print,
+                        causal: bool = True, speed_colors: bool = False, style: dict | None = None, E='auto', d: dict | None = None,
+                        out_path: str | None = None, **kw) -> list:
+    """Movie of the preprocessed data next to the data + ``method``'s field (bench cache ``bench_<name>_<method>.npz``;
+    no bench-pool needed). Full recording (all ok frames) or volumes [t0, t1]; ``clips`` adds −10…+30 s windows around
+    the first ``n_clips`` rises (needs the events cache). ``E='auto'`` loads the events cache if it exists (≈ 0.5–1 GB;
+    pass ``E=None`` to skip, or an already loaded dict); ``d`` = an already loaded ``fm.load_bench`` dict.
+    -> ``movies/flow/side_<name>_<method>[_t0-t1].mp4`` (or ``out_path``), clips in ``movies/flow/clips/``."""
+    import time
+    from . import methods as fm
+    if d is None:
+        p_ = fm.bench_path(name, method, cache_dir)
+        if not os.path.exists(p_):
+            raise FileNotFoundError(f'{p_}: run g5ht-analysis flow --stage bench --worm {name} --bench-method {method}')
+        d = fm.load_bench(name, method, cache_dir)
+    if isinstance(E, str) and E == 'auto':
+        E = fl.load_events(name, cache_dir)
+    mv = SideBySideMovie(d, E, causal=causal, speed_colors=speed_colors, style=style, **kw)
+    ok = np.flatnonzero(mv.ok)
+    a = int(ok[0] if t0 is None else t0)
+    b = int(ok[-1] if t1 is None else t1)
+    tag = f'{method}' + ('' if causal else '_centred') + ('_speed' if speed_colors else '')
+    rng = '' if (t0 is None and t1 is None) else f'_{a}-{b}'
+    p = out_path or os.path.join(out_dir, f'side_{name}_{tag}{rng}.mp4')
+    tt = time.time()
+    render(mv, range(a, b + 1), p, fps, quality)
+    log(f'  [{name}] side-by-side {method} movie {b - a + 1} frames in {time.time() - tt:.0f}s -> {p}')
+    paths = [p]
+    if clips and E is not None:
+        for lab, c0, c1 in [w for w in clip_windows(dict(dt=float(d['dt']), T=mv.X.shape[0]), E) if w[0].startswith('rise')][:n_clips]:
+            tt = time.time()
+            mc = SideBySideMovie(d, E, causal=causal, speed_colors=speed_colors, style=style, lim=mv.lim, trace_span_s=80.0, **kw)
+            pc = os.path.join(out_dir, 'clips', f'side_{name}_{tag}_{lab}.mp4')
+            render(mc, range(c0, c1 + 1), pc, fps / 2, quality)
+            log(f'  [{name}] side-by-side clip {lab}: {c1 - c0 + 1} frames in {time.time() - tt:.0f}s -> {pc}')
+            paths.append(pc)
+    return paths

@@ -85,6 +85,14 @@ def run(target, stages=None, overrides=None, reg_type=None, tag=None, force: boo
             print('[pipeline] extract cache is current (use --force to rebuild)')
     res = None
     if 'signal' in stages:
+        if 'extract' not in stages:
+            from .extract import _has_gaps
+            _, attrs = io.open_source(out_dir, p.reg_type)
+            E = io.load_extract(out_dir)
+            if E is not None and not E.has('volume_dropped') and _has_gaps(attrs.get('frame_indices')):
+                raise SystemExit(f'[pipeline] {out_dir}: the extract cache predates the acquisition-volume grid and '
+                                 'this recording has dropped volumes (behaviour / encounter would be misaligned). '
+                                 'Re-run with the extract stage (drop --stages signal).')
         res = run_signal(out_dir, p, n_jobs=n_jobs, figures=figures)
         if qc_checks:
             from .qc import qc_checks as _checks

@@ -28,6 +28,14 @@ STUDIES = {
     "neural-pde": "g5ht_analysis.pde.run_neural_pde",              # spectral / fit / synth (GPU) -> pool
     "dimred": "g5ht_analysis.dimred.run_dimred",                   # one dataset per task
     "motion-benchmark": "g5ht_analysis.artifacts.run_benchmark",   # correction-mode benchmark
+    "snr": "g5ht_analysis.artifacts.run_snr",                       # what the preprocess snr_map measures (notebook 14)
+    "global1d": "g5ht_analysis.global1d.run_global1d",              # 1-D global signal: rise / fall tables (notebook 15)
+    "kinematics": "g5ht_analysis.kinematics.run_kinematics",        # 20 Hz posture caches + pooled eigenworms (notebook 16)
+    "states": "g5ht_analysis.states.run_states",                    # behaviour states (HMM) + nose/head bending (notebook 17)
+    "sigbeh": "g5ht_analysis.sigbeh.run_sigbeh",                    # signal vs behaviour summaries (notebook 19)
+    "nose": "g5ht_analysis.nose.run_nose",                          # nose bending angle / amplitude / frequency, movies (notebook 18)
+    "flowdyn": "g5ht_analysis.flowdyn.run_flowdyn",                 # flow release / sink / kinetics of one recording (notebook 20)
+    "apalign": "g5ht_analysis.apalign.run_apalign",                 # common A-P axis across worms from landmarks (notebook 22)
     "figures": "g5ht_analysis.make_figures",                       # presentation + story figure sets
     "import-caches": "g5ht_analysis.import_caches",
 }

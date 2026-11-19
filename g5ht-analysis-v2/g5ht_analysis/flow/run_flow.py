@@ -17,6 +17,8 @@
     g5ht-analysis flow --stage bench --worm worm001 --bench-method stlk_bc --jobs 4
     g5ht-analysis flow --stage bench-pool --worm worm001        # scoreboard + agreement + montage moments -> bench_<worm>.npz
     g5ht-analysis flow --stage bench-movie --worm worm001       # side-by-side movie of every cached method
+    # preprocessed data | data + one estimator's field (default stlk_bc, past-only); needs only bench_<worm>_<method>.npz
+    g5ht-analysis flow --stage side-movie --worm worm001 [--bench-method stlk_bc] [--t0 .. --t1 ..] [--clips] [--speed-colors] [--centred]
     g5ht-analysis flow --stage bench-group [--worms worm001 worm002 worm004]   # flow/group.py -> bench_group_stlk_bc.npz
 
 Slurm (``g5ht-analysis slurm flow --stage S`` or ``--chain``): see ``SLURM_STAGES`` / ``slurm_manifest`` below.
@@ -46,6 +48,8 @@ SLURM_STAGES = {
                         doc='worm × method: the flow-method bench (BLAS uses every CPU)'),
     'bench-pool':  dict(array=True, cpus=4, mem='16G', time='1:00:00', worms='flow', after=['bench'], doc='scoreboard per worm'),
     'bench-movie': dict(array=True, cpus=2, mem='10G', time='2:30:00', worms='flow', after=['bench-pool'], doc='bench movie per worm'),
+    'side-movie':  dict(array=True, cpus=2, mem='10G', time='2:30:00', worms='flow', after=['bench'],
+                        doc='preprocessed data | data + one method\'s field (default stlk_bc) per worm'),
     'bench-group': dict(array=False, cpus=4, mem='16G', time='1:00:00', after=['bench-pool'],
                         doc='1-D projections / ETAs / spread of stlk_bc pooled over worms'),
 }
@@ -69,6 +73,11 @@ def slurm_manifest(stage: str, args) -> list:
     if stage == 'bench':
         bworms = list(args.worms) if getattr(args, 'worms', None) else [fm.BENCH_WORM]
         return [f'{w} --bench-method {m}' for w in bworms for m in picks('--bench-method', fm.METHODS)]
+    if stage == 'side-movie':
+        sworms = list(args.worms) if getattr(args, 'worms', None) else [w for w in FLOW_WORMS
+                                                                      if os.path.exists(fm.bench_path(w, 'stlk_bc'))] or [fm.BENCH_WORM]
+        meths = picks('--bench-method', ['stlk_bc'])
+        return [f'{w} --bench-method {m}' for w in sworms for m in meths]
     if stage in ('bench-pool', 'bench-movie'):
         return list(args.worms) if getattr(args, 'worms', None) else [fm.BENCH_WORM]
     return worms
@@ -90,10 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--t0', type=int)
     ap.add_argument('--t1', type=int)
     ap.add_argument('--no-clips', action='store_true')
+    ap.add_argument('--clips', action='store_true', help='side-movie: also render clips around the first rises')
+    ap.add_argument('--speed-colors', action='store_true', help='side-movie: colour arrows by speed')
+    ap.add_argument('--centred', action='store_true', help='side-movie: centred field instead of the past-only one')
     ap.add_argument('--instant', action='store_true', help='movie: per-pair arrows instead of the window-mean field')
     ap.add_argument('--panels', default=','.join(('S', 'R', 'ST', 'HSV', 'DIV', 'FRONT')), help='movie panels (FRONT or CURL in the last slot)')
     ap.add_argument('--worms', nargs='*', help='pool / bench-group: worms to include (default: every cached worm)')
-    ap.add_argument('--bench-method', help='bench: estimator key (flow.methods.METHODS)')
+    ap.add_argument('--bench-method', help='bench: estimator key (flow.methods.METHODS); side-movie: default stlk_bc')
     ap.add_argument('--no-rfp', action='store_true', help='bench: skip the RFP-channel run')
     ap.add_argument('--no-null', action='store_true', help='bench: skip the noise-sequence null')
     return ap
@@ -104,7 +116,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     os.makedirs(args.cache_dir, exist_ok=True)
     t0 = time.time()
-    if args.stage in ('flow', 'events', 'sweep', 'movie', 'bench', 'bench-pool', 'bench-movie') and args.worm not in ALL:
+    if args.stage in ('flow', 'events', 'sweep', 'movie', 'bench', 'bench-pool', 'bench-movie', 'side-movie') and args.worm not in ALL:
         ap.error(f'--worm must be one of {list(ALL)}')
 
     if args.stage == 'flow':
@@ -202,6 +214,16 @@ def main(argv=None) -> int:
         from . import movies as fmv
         paths = fmv.render_bench(args.worm, cache_dir=args.cache_dir, out_dir=args.movie_dir, fps=args.fps, t0=args.t0, t1=args.t1,
                                  clips=not args.no_clips)
+        for p in paths:
+            print(f'  {p} ({os.path.getsize(p) / 1e6:.1f} MB)')
+        print(f'done in {time.time() - t0:.0f}s')
+        return 0
+
+    if args.stage == 'side-movie':
+        from . import movies as fmv
+        paths = fmv.render_side_by_side(args.worm, method=args.bench_method or 'stlk_bc', cache_dir=args.cache_dir, out_dir=args.movie_dir,
+                                        fps=args.fps, t0=args.t0, t1=args.t1, clips=args.clips, causal=not args.centred,
+                                        speed_colors=args.speed_colors)
         for p in paths:
             print(f'  {p} ({os.path.getsize(p) / 1e6:.1f} MB)')
         print(f'done in {time.time() - t0:.0f}s')

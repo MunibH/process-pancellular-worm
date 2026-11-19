@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 import matplotlib.colors as mcolors
+import numpy as np
 
 GROUPS = ("g5ht", "gfp")
 GROUP_COLORS = {"g5ht": "#1b7837", "gfp": "#762a83"}           # sensor green, GFP control purple (everywhere)
@@ -50,7 +51,7 @@ _PRESETS = {
 }
 
 
-def set_style(preset: str | int = "default", font: int = 10):
+def set_style(preset: str | int = "default", font: int = 12):
     """Apply one of the rcParams presets ('default' = notebook figures, 'presentation', 'story').
     A number as the first argument is the font size of the default preset (the old ``set_style(font)`` of the
     flow / spatiotemporal figure modules)."""

@@ -178,10 +178,8 @@ def make_nir_video(
     # ---- resolve paths ----
     if out_dir is None:
         out_dir = dataset_dir(input_h5_pth)
-    if out_fn is None and not draw_spline:
-        out_fn = os.path.join(out_dir, 'nir', 'nir_video.mp4')
-    else:
-        out_fn = os.path.join(out_dir, 'nir', 'nir_video_spline.mp4')
+    if out_fn is None:
+        out_fn = os.path.join(out_dir, 'nir', 'nir_video_spline.mp4' if draw_spline else 'nir_video.mp4')
     if sync_h5_path is None:
         sync_h5_path = os.path.join(out_dir, 'nir', 'sync_results.h5')
     if rez_h5_path is None:

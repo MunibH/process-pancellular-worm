@@ -34,6 +34,12 @@ Flavor suffixes (combinable, on any preset):
 * ``_mask``: mask-aware. A stage-0 registration of the smoothed signed-distance maps of the two
   worm masks (MSD; rigid -> affine -> B-spline 16 um) initializes the preset's intensity stages,
   so the worm outlines are aligned before the RFP texture is.
+* ``_lm<w>`` (e.g. ``ncc_g4_be0_lm0.1``): landmark-constrained. Every stage gets an extra
+  ``CorrespondingPointsEuclideanDistanceMetric`` term with weight ``w``, pulling each fixed-frame
+  landmark onto its moving-frame counterpart (mean distance in um). It is a soft correspondence
+  penalty, not a constraint on landmark spacing; the B-spline + bending energy keep the deformation
+  free. The point sets are passed to ``register_volume(fixed_points_xyz=..., moving_points_xyz=...)``
+  (see :mod:`registration.landmarks`). Must come last in the name.
 
 ``preset_maps(name)`` returns the maps; ``write_parameter_files`` exports them as elastix ``.txt``
 files (``resources/elastix_presets/<preset>/``) for use with the elastix CLI.
@@ -51,6 +57,36 @@ PYR4 = ["8", "8", "2", "4", "4", "1", "2", "2", "1", "1", "1", "1"]
 PYR3_ISO = ["4", "4", "4", "2", "2", "2", "1", "1", "1"]
 PYR4_ISO = ["8", "8", "8", "4", "4", "4", "2", "2", "2", "1", "1", "1"]
 FLAVORS = ("_iso", "_mask")
+LANDMARK_METRIC = "CorrespondingPointsEuclideanDistanceMetric"
+_LM = re.compile(r"_lm([\d.]+(?:e-?\d+)?)$")
+
+
+def split_landmark_weight(name):
+    """``'ncc_g4_be0_lm0.1'`` -> ``('ncc_g4_be0', 0.1)``; ``(name, None)`` without ``_lm<w>``."""
+    m = _LM.search(name)
+    return (name[: m.start()], float(m.group(1))) if m else (name, None)
+
+
+def add_landmark_metric(maps, weight):
+    """Return copies of ``maps`` with a corresponding-points term of ``weight`` added to every stage."""
+    out = []
+    for m in maps:
+        m = {k: list(v) for k, v in m.items()}
+        metrics = [x for x in m["Metric"] if x != LANDMARK_METRIC]
+        weights = [m.get(f"Metric{i}Weight", ["1.0"])[0] for i in range(len(metrics))]
+        for k in [k for k in m if re.fullmatch(r"Metric\d+Weight", k)]:
+            m.pop(k)
+        m["Registration"] = ["MultiMetricMultiResolutionRegistration"]
+        m["Metric"] = metrics + [LANDMARK_METRIC]
+        for i, w in enumerate(weights + [f"{weight:g}"]):
+            m[f"Metric{i}Weight"] = [w]
+        out.append(m)
+    return out
+
+
+def maps_use_landmarks(maps):
+    """True if any stage of ``maps`` has the corresponding-points metric."""
+    return any(LANDMARK_METRIC in m.get("Metric", []) for m in maps)
 
 
 def _defaults(kind, n_res=4, grid=None):
@@ -113,13 +149,16 @@ _TUNABLE = re.compile(r"(ncc|mi|msd)_g([\d.]+)_be([\d.e-]+)(_fast|_xfast|_nonlin
 def parse_preset(name):
     """Split a preset name into ``(base, flags)`` without building any map (no itk needed).
 
-    ``flags`` is a subset of {"iso", "mask"}. Repeated suffixes are allowed, so
+    ``flags`` is a subset of {"iso", "mask", "lm<w>"}. Repeated suffixes are allowed, so
     ``@best_iso`` still parses when ``@best`` is already an ``_iso`` preset.
 
     Raises:
         KeyError: if the base name is not a known preset.
     """
     flags, base = set(), name
+    base, lm = split_landmark_weight(base)
+    if lm is not None:
+        flags.add(f"lm{lm:g}")
     while base.endswith(FLAVORS):
         suf = next(f for f in FLAVORS if base.endswith(f))
         flags.add(suf[1:])
@@ -170,6 +209,9 @@ def preset_maps(name):
     may end in ``_iso`` and/or ``_mask`` (see the module docstring); the ``_mask`` stage 0 comes
     from :func:`mask_stage_maps` and is run by ``register_volume``.
     """
+    stem, lm = split_landmark_weight(name)
+    if lm is not None:
+        return add_landmark_metric(preset_maps(stem), lm)
     base, flags = parse_preset(name)
     iso = "iso" in flags
     if base == "baseline_unit":

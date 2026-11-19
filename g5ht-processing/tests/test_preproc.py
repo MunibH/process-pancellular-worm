@@ -208,6 +208,107 @@ def test_signal_matches_truth_with_encounter():
     assert np.allclose(a, b2, atol=1e-4)
 
 
+def test_dropped_volumes_stay_on_the_acquisition_grid():
+    """Volumes missing from the registered zarr (frame_indices with gaps) become NaN rows, so row index ==
+    acquisition volume and the encounter / truth stay aligned after the gap."""
+    raw, attrs, mask2d, truth = make_recording()
+    drop = [70, 71, 72, 73, 74, 75, 76, 77, 210]
+    keep = np.setdiff1d(np.arange(raw.shape[0]), drop)
+    attrs = {**attrs, 'frame_indices': keep.tolist(), 'n_frames': len(keep)}
+    out_dir = tempfile.mkdtemp(prefix='g5ht_preproc_gaps_')
+    p = PreprocParams(bg_dilate_px=2, ref_max_frames=200, patch_px=24, patch_step_px=12, bg_inner_px=2, bg_outer_px=10,
+                      bg_column_px=15)
+    run_extract(out_dir, p, n_jobs=2, raw=raw[keep], attrs=attrs, mask2d=mask2d)
+    E = io.load_extract(out_dir)
+    assert E.array('gfp').shape[0] == 300 and E.volume_dropped.sum() == len(drop)
+    assert np.isnan(E.array('gfp')[70]).all() and E.meta['frame_indices'] == list(range(300))
+    ann.save_encounter(out_dir, truth['encounter'], t_s=np.arange(300) / 2.0)      # acquisition volume number
+    res = run_signal(out_dir, p, n_jobs=2, write=True, behavior=None, figures=False, verbose=False)
+    assert not res.frame_ok[drop].any() and res.volume_dropped[drop].all() and res.t_s.shape == (300,)
+    assert res.meta['frames']['n_volumes_dropped'] == len(drop)
+    sb = _binned_truth(truth)
+    v, ok = res.valid_mask, res.frame_ok
+    est, tru = res.dRR0_filtered[ok][:, v], sb[ok][:, v]
+    fin = np.isfinite(est)
+    assert np.corrcoef(est[fin], tru[fin])[0, 1] > 0.9
+    # the step is at the true encounter volume, not 8 rows late: left-half mean just after it is already up
+    left = np.zeros_like(v)
+    left[:, :, :14] = True
+    k = res.kymo_ap_t[:, :14]
+    assert np.nanmedian(k[102:108]) > 0.25 and abs(np.nanmedian(k[88:98])) < 0.15
+
+
+def test_pooled_product_recovers_truth_with_less_noise():
+    out_dir, p, raw, truth = _dataset()
+    ann.save_encounter(out_dir, truth['encounter'], t_s=np.arange(300) / 2.0)
+    try:
+        res = run_signal(out_dir, p, n_jobs=2, write=True, behavior=None, figures=False, verbose=False)
+    finally:
+        os.remove(ann.encounter_json_path(out_dir))
+    ok = res.frame_ok
+    pv = res.pooled_valid
+    assert res.pooled_dRR0_filtered.shape == (300, 20, 30) and pv.sum() >= res.valid_mask.any(0).sum() * 0.9
+    tru2 = _binned_truth(truth).mean(1)                                # truth is the same in every plane
+    est = res.pooled_dRR0_filtered[ok][:, pv]
+    fin = np.isfinite(est)
+    assert np.corrcoef(est[fin], tru2[ok][:, pv][fin])[0, 1] > 0.9
+    post = np.nanmedian(res.pooled_dRR0_filtered[110:140][:, pv & (np.arange(30) < 14)[None]])
+    assert 0.25 < post < 0.8, post
+    # A-P profile: on a bright worm (every voxel usable) pooling gives the same noise and extent
+    c = res.meta['coverage']
+    assert c['pooled_kymo_noise_median'] < 1.2 * c['kymo_noise_median']
+    assert res.ap_valid.sum() >= 20 and res.pooled_ap_valid.sum() >= res.ap_valid.sum() - 2
+    assert np.isnan(res.pooled_kymo_ap_t[:, ~res.pooled_ap_valid & ~res.pooled_valid.any(0)]).all()
+    kp = res.pooled_kymo_ap_t
+    assert np.nanmedian(kp[110:140, 2:12]) > 0.25 and abs(np.nanmedian(kp[20:60, 2:12])) < 0.1
+    pp = io.load_preprocessed(out_dir)
+    assert pp.has('pooled_dRR0_filtered') and pp.has('ap_valid') and pp.meta['schema_minor'] >= 2
+
+
+def test_pooled_product_keeps_dim_voxels():
+    """Photon-starved worm: per-voxel criteria drop about half of the footprint, the ratio of z-sums keeps
+    it and is closer to the truth."""
+    out_dir, p, raw, truth = _dataset('dim', gain=0.02)
+    ann.save_encounter(out_dir, truth['encounter'], t_s=np.arange(300) / 2.0)
+    try:
+        res = run_signal(out_dir, p, n_jobs=2, write=False, behavior=None, figures=False, verbose=False)
+    finally:
+        os.remove(ann.encounter_json_path(out_dir))
+    c = res.meta['coverage']
+    assert c['footprint_valid_frac'] < 0.8 and c['pooled_footprint_valid_frac'] > 0.9
+    assert res.pooled_ap_valid.sum() > res.ap_valid.sum()
+    ok, both = res.frame_ok, res.ap_valid & res.pooled_ap_valid
+    tx = _binned_truth(truth).mean((1, 2))[ok][:, both]
+    err_v = np.sqrt(np.nanmean((res.kymo_ap_t[ok][:, both] - tx) ** 2))
+    err_p = np.sqrt(np.nanmean((res.pooled_kymo_ap_t[ok][:, both] - tx) ** 2))
+    assert err_p < err_v, (err_p, err_v)
+
+
+def test_pooled_product_is_zero_on_a_control():
+    out_dir, p, raw, truth = _dataset('nosignal_pooled', no_signal=True)
+    pc = PreprocParams.from_dict({**p.to_dict(), 'baseline_source': 'percentile', 'baseline_percentile': 50.0})
+    res = run_signal(out_dir, pc, n_jobs=2, write=False, behavior=None, figures=False, verbose=False)
+    x = res.pooled_dRR0_filtered[res.frame_ok][:, res.pooled_valid]
+    assert abs(np.nanmedian(x)) < 0.02 and np.nanpercentile(np.abs(x), 95) < 0.15
+
+
+def test_filtered_signal_fills_short_bad_gaps_only():
+    """dRR0 is NaN at every bad frame; dRR0_filtered is interpolated across gaps <= max_fill_s (flagged in
+    ``filled``) and NaN across longer ones. Downstream code selects rows with frame_ok."""
+    out_dir, p, raw, truth = _dataset()
+    ann_path = ann.annotations_path(out_dir)
+    io.write_json(ann_path, {'bad_frames': '240-259'})                 # 10 s at 2 Hz > max_fill_s (3 s)
+    try:
+        res = run_signal(out_dir, p, n_jobs=2, write=False, behavior=None, figures=False, verbose=False)
+    finally:
+        os.remove(ann_path)
+    v = res.valid_mask
+    short = truth['bad_frames']                                         # 2 frames = 1 s
+    assert np.isnan(res.dRR0[short][:, v]).all()
+    assert np.isfinite(res.dRR0_filtered[short][:, v]).mean() > 0.9 and res.filled[short][:, v].mean() > 0.9
+    assert np.isnan(res.dRR0_filtered[245:255][:, v]).all()
+
+
 def test_ratio_and_regress_remove_shared_artifact():
     out_dir, p, raw, truth = _dataset()
     sb = _binned_truth(truth)

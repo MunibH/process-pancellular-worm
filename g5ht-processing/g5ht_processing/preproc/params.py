@@ -17,7 +17,9 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Optional, Tuple
 
 SCHEMA_VERSION = 2          # major: array layout / semantics; loaders accept any 2.x
-SCHEMA_MINOR = 1            # 2.1 (2026-11): beh_speed = NIR speed (not |velocity|), beh_velocity from the
+SCHEMA_MINOR = 2            # 2.2 (2026-11-12): rows == acquisition volumes (dropped volumes are NaN rows,
+                            #   ``volume_dropped``), ``ap_valid``, photon-pooled 2-D product (``pooled_*``)
+                            # 2.1 (2026-11): beh_speed = NIR speed (not |velocity|), beh_velocity from the
                             #   corrected world position (stage - offset), new beh_reversal
 
 # bit flags for PreprocParams/outputs -------------------------------------------------------
@@ -103,9 +105,11 @@ class PreprocParams:
     max_nuisance_frac: Optional[float] = 0.5 # 'reg_noisy': > this fraction of fast GFP variance is nuisance
                                              #   (regress_local / regress_rfp_modes only)
     sample_z_k: float = 4.0                  # per-sample RFP misregistration |z| threshold (vs measured noise)
-    patch_zncc_floor: Optional[float] = 0.90 # sample bad if its patch ZNCC < this (None disables patch flags) ...
-    patch_zncc_mad_k: float = 4.0            # ... or < patch median - k x (upper-tail MAD: the clean side, so a
-                                             #   long misregistered stretch cannot inflate its own threshold)
+    patch_zncc_floor: Optional[float] = 0.90 # sample bad if its patch ZNCC is below BOTH this (None disables
+    patch_zncc_mad_k: float = 4.0            #   patch flags) AND patch median - k x (upper-tail MAD: the clean
+                                             #   side, so a long misregistered stretch cannot inflate its own
+                                             #   threshold). I.e. threshold = min(floor, median - k MAD): a
+                                             #   sample at or above the floor is never flagged.
     max_patch_bad_frac: float = 0.5          # voxel excluded if more of its samples are patch-flagged
     rfp_slow_dev_max: float = 0.3            # flag samples whose slow RFP level deviates > 30%
     rfp_slow_hz: float = 1 / 60.0            # cutoff defining the 'slow' RFP level
@@ -160,6 +164,18 @@ class PreprocParams:
     max_baseline_s: Optional[float] = None   # cap baseline length (None = everything before)
     min_baseline_sample_frac: float = 0.5    # voxel needs this fraction of window samples
     use_auto_encounter: bool = True          # use a confident data-inferred encounter if unlabeled
+    baseline_level_window: str = 'pre'       # 'group' baseline: frames defining each voxel's own level. 'pre' =
+                                             #   the pre-encounter window (falls back to 'all' without one); 'all' =
+                                             #   every good frame, which scales R0 by the voxel's whole-recording
+                                             #   level and so compresses voxels that respond more than their 4 um
+                                             #   neighbourhood (worm001, 2026-11-12: top-10% responders 3.01 -> 3.57
+                                             #   with 'pre', bottom half and the null region unchanged, noise +3.5%)
+    # photon-pooled 2-D product and valid A-P extent
+    pooled_min_cover: float = 0.5            # pooled column NaN in a frame if its present voxels carry less
+                                             #   than this fraction of the column's reference RFP
+    pooled_min_voxels: int = 3               # pooled column needs at least this many pool voxels
+    ap_min_voxels: int = 5                   # A-P column needs this many valid voxels (kymo_ap_t, ap_valid)
+    ap_min_finite_frac: float = 0.8          # ... and a value in this fraction of good frames to be 'valid'
     # gaps / filtering
     max_fill_s: float = 3.0                  # linearly fill NaN gaps up to this long
     lowpass_hz: Optional[float] = 0.3        # zero-phase Butterworth cutoff (None = no filtering)
@@ -213,6 +229,8 @@ class PreprocParams:
             raise ValueError(f'baseline_space must be voxel/local/group, got {self.baseline_space!r}')
         if self.baseline_source not in ('auto', 'pre', 'percentile'):
             raise ValueError(f'baseline_source must be auto/pre/percentile, got {self.baseline_source!r}')
+        if self.baseline_level_window not in ('all', 'pre'):
+            raise ValueError(f'baseline_level_window must be all/pre, got {self.baseline_level_window!r}')
         if self.dataset_kind not in ('auto', 'sensor', 'gfp_control'):
             raise ValueError(f'dataset_kind must be auto/sensor/gfp_control, got {self.dataset_kind!r}')
         if self.bin_hw < 1:

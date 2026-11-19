@@ -36,6 +36,7 @@ from .params import BAD_SAMPLE, FRAME_BAD, PreprocParams
 from .spatial import local_coherence, plane_median_floor, ring_kernel, sigma_vox, smooth_frames
 from .temporal import interpolate_gaps, lowpass
 from .voxels import build_valid, reason_counts
+from . import pooled as pooled_mod
 
 # arrays written to preprocessed.zarr: name -> chunking kind
 OUTPUT_ARRAYS = {
@@ -54,6 +55,12 @@ OUTPUT_ARRAYS = {
     'global_rfp': 'small', 'global_gfp': 'small', 'global_signal': 'small',
     'missing_frac_t': 'small', 'invalid_frac_t': 'small', 'coherence_null95': 'small',
     'zncc_patch_mean_t': 'small', 'null_region_t': 'small', 'kymo_ap_t': 'small',
+    # schema 2.2: acquisition-volume grid, valid A-P extent, photon-pooled 2-D product (pooled.py)
+    'volume_dropped': 'small', 'ap_valid': 'small',
+    'pooled_dRR0': 'thw', 'pooled_dRR0_filtered': 'thw', 'pooled_valid': 'small', 'pooled_R0': 'small',
+    'pooled_noise': 'small', 'pooled_expected_noise': 'small', 'pooled_n_voxels': 'small',
+    'pooled_cover_t': 'small', 'pooled_kymo_ap_t': 'small', 'pooled_kymo_ap_raw_t': 'small',
+    'pooled_ap_valid': 'small', 'pooled_ap_noise': 'small',
 }
 
 
@@ -107,6 +114,9 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         missing_t = np.nanmean(E.missing_frac_tz[:, zsel], axis=1)
     manual = np.zeros(T, bool)
     manual[ann.manual_bad_frames(out_dir, T)] = True
+    # volumes that never reached the registered zarr are NaN rows of the cache (row == acquisition volume)
+    vol_dropped = np.asarray(E.volume_dropped, bool) if E.has('volume_dropped') else np.zeros(T, bool)
+    missing_t = np.where(vol_dropped | ~np.isfinite(missing_t), 1.0, missing_t)
     frame_ok, reason_t = frame_flags(bad_tz, bad_z, global_rfp, missing_t, manual, p, fps, global_gfp=global_gfp)
     _log(f'frames: {int((~frame_ok).sum())}/{T} bad frames ({int(((reason_t & FRAME_BAD["startup"]) > 0).sum())} startup), '
          f'{int(bad_tz.sum())} bad (t,z), {int(bad_z.sum())} chronic bad planes', verbose)
@@ -297,7 +307,6 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         return beta, gq, extra
 
     B2 = list(pool.map(b2, range(Z)))
-    del R_all
     beta = np.stack([b[0] for b in B2])
     zero = np.zeros(N, np.float32)
     beta_zncc = np.stack([b[2].get('beta_zncc', zero) for b in B2])
@@ -364,8 +373,32 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
                 'rel_noise': rel_noise.reshape(shp), 'rfp_excess': rfp_excess.reshape(shp),
                 'bad_sample_frac': bad_sample_frac.reshape(shp), 'patch_bad_frac': patch_bad_frac.reshape(shp),
                 'sat_frac': sat_frac, 'finite_frac': fin_q, 'nuisance_var_frac': nuis_frac.reshape(shp)}
-    clean, _, _ = build_valid(pre_maps, bad_z, p)
+    clean, pre_reason, _ = build_valid(pre_maps, bad_z, p)
+
+    # ------------------------------------------------------------------ photon-pooled z-sums (pooled.py)
+    pool_m = pooled_mod.pool_mask(pre_reason).reshape(Z, N) & cand
+    acc = pooled_mod.Accumulator(T, N)
+
+    def pooled_plane(j):
+        G, R = load_z(j)
+        flags = bad_s[:, j] > 0
+        G[flags] = np.nan
+        R[flags] = np.nan
+        R_den = None if R_all is None else (R_all[:, j] * rref[j][None]).astype(np.float32)
+        return j, G, R, R_den
+
+    for j0 in range(0, Z, max(1, n_jobs)):                 # bounded memory: n_jobs planes at a time
+        for j, G, R, R_den in pool.map(pooled_plane, range(j0, min(Z, j0 + max(1, n_jobs)))):
+            acc.add(G, R, R_den, rref[j], gref[j], sigG_exp[j], pool_m[j])
+    del R_all
     group = p.baseline_space == 'group'
+    # frames that define each voxel's own level in the group baseline: 'pre' = the baseline window
+    # (a voxel that responds more than its neighbourhood then keeps its full dR/R0), 'all' = every good frame
+    lev_rows = ok_rows
+    if use_pre and p.baseline_level_window == 'pre':
+        lev_rows = ok_rows.copy()
+        lev_rows[:win['window'][0]] = False
+        lev_rows[win['window'][1]:] = False
     sig2d = sigma_vox(p.baseline_group_um, voxel_um)[1:] if group else None
 
     def b3_lp(j):
@@ -384,7 +417,11 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         # per-voxel trace is biased low (~1.3 sigma; +45% on the GFP control); the pooled trace is not.
         cj = clean[j].reshape(N)
         with np.errstate(all='ignore'):
-            lev = np.nanmedian(np.where(ok_rows[:, None], Q_lp, np.nan), axis=0)
+            lev = np.nanmedian(np.where(lev_rows[:, None], Q_lp, np.nan), axis=0)
+            if lev_rows is not ok_rows:                    # too few window samples -> whole-recording level
+                lev_all = np.nanmedian(np.where(ok_rows[:, None], Q_lp, np.nan), axis=0)
+                few = np.isfinite(Q_lp[lev_rows]).sum(0) < max(3, p.min_baseline_sample_frac * lev_rows.sum())
+                lev = np.where(few | ~np.isfinite(lev), lev_all, lev)
             rel = np.where(cj[None] & (lev > 0)[None], Q_lp / lev[None], np.nan).astype(np.float32)
         pooled = smooth_frames(rel.reshape(T, Hb, Wb), sig2d, pool=None).reshape(T, N)
         with np.errstate(all='ignore'):
@@ -466,8 +503,30 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         # data: the GFP control reads 0.2-1.2 by z-MIP but 0.0 by mean)
         vcol = valid.sum((0, 1))
         kymo_ap = np.full((T, Wb), np.nan, np.float32)
-        for x in np.flatnonzero(vcol >= 5):
+        for x in np.flatnonzero(vcol >= p.ap_min_voxels):
             kymo_ap[:, x] = np.nanmean(dRR0_f4[:, :, :, x][:, valid[:, :, x]], axis=1)
+        # valid A-P extent: enough valid voxels in the column AND a value in most good frames
+        fin_x = np.isfinite(kymo_ap[frame_ok]).mean(0) if frame_ok.any() else np.zeros(Wb)
+        ap_valid = (vcol >= p.ap_min_voxels) & (fin_x >= p.ap_min_finite_frac)
+
+    P2 = pooled_mod.run_pooled(acc, (Hb, Wb), frame_ok, fps, p, win['window'] if use_pre else None,
+                               np.nanmean(zncc_patch, axis=1) if zncc_patch is not None else None, nearest,
+                               g_rfp_cov, rfp_modes)
+    del acc
+    foot_t = (tissue_frac >= p.min_tissue_frac).any(0)
+    cover = {
+        'footprint_valid_frac': float(valid.any(0).sum() / max(foot_t.sum(), 1)),
+        'pooled_footprint_valid_frac': float(P2['pooled_valid'].sum() / max(foot_t.sum(), 1)),
+        'ap_valid_frac': float(ap_valid.sum() / max(foot_t.any(0).sum(), 1)),
+        'pooled_ap_valid_frac': float(P2['pooled_ap_valid'].sum() / max(foot_t.any(0).sum(), 1)),
+        'valid_per_plane': valid.sum((1, 2)).tolist(),
+        'tissue_per_plane': (tissue_frac >= p.min_tissue_frac).sum((1, 2)).tolist(),
+        'pooled_voxels': int(pool_m.sum()),
+    }
+    with np.errstate(all='ignore'), _quiet():
+        cover['kymo_noise_median'] = float(np.nanmedian(np.nanstd(np.diff(kymo_ap[frame_ok][:, ap_valid], axis=0), axis=0)) / np.sqrt(2)) if ap_valid.any() else None
+        pk = P2['pooled_kymo_ap_t'][frame_ok][:, P2['pooled_ap_valid']]
+        cover['pooled_kymo_noise_median'] = float(np.nanmedian(np.nanstd(np.diff(pk, axis=0), axis=0)) / np.sqrt(2)) if pk.size else None
 
     # posture coupling of the A-P pattern (diagnostic; the GFP control gives the null level)
     posture_cpl = None
@@ -544,10 +603,13 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         'bleach_fit': {'rfp': info_r, 'gfp': info_g, 'applied': p.bleach},
         'mask': {'gmm_threshold': vinfo['gmm_threshold'], 'rfp_excess_threshold': vinfo['rfp_excess_threshold'],
                  'n_tissue_voxels': n_tissue, 'n_valid_voxels': int(valid.sum()),
+                 # 3-D fraction: the anatomical mask is a 2-D outline through every z-plane, so most of this
+                 # "tissue" is dim out-of-focus volume; see 'coverage' for the 2-D footprint / A-P numbers
                  'pct_valid_of_tissue': 100.0 * valid.sum() / max(n_tissue, 1), 'excluded_by_reason': counts},
+        'coverage': cover,
         'frames': {'n_bad': int((~frame_ok).sum()), 'n_manual': int(manual.sum()),
                    'n_bad_tz': int(bad_tz.sum()), 'bad_z': np.flatnonzero(bad_z).tolist(),
-                   'n_invalid_frac': int(newly_bad.sum())},
+                   'n_invalid_frac': int(newly_bad.sum()), 'n_volumes_dropped': int(vol_dropped.sum())},
         'runtime_s': round(time.time() - t0, 1),
         'diag': {'noise_rfp': diagR, 'noise_gfp': diagG, 'gmm': vinfo['gmm_diag']},
     }
@@ -573,6 +635,7 @@ def run_signal(out_dir: str, p: PreprocParams, n_jobs: int = 8, z_sel=None, writ
         meta=meta, fps=fps, encounter_frame=enc['frame'], out_dir=out_dir,
         cfg=SimpleNamespace(fps=fps), behavior=behavior, enc_signals=sig, posture=posture,
         rfp_mode_t=rfp_modes, rfp_mode_loading=mode_loading, beta_modes=beta_modes,
+        volume_dropped=vol_dropped, ap_valid=ap_valid, **P2,
     )
     for k, v in (posture or {}).items():
         setattr(res, f'beh_{k}', np.asarray(v, np.float32))

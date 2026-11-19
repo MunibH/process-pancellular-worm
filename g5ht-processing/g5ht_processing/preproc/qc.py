@@ -464,7 +464,7 @@ def qc_checks(r) -> list:
         print(f'[qc] variance-share check failed: {type(e).__name__}: {e}')
     nf = m['frames'].get('n_invalid_frac')
     if nf:
-        out.append(('INFO', f'{nf} frames dropped for > {100 * m["params"].get("max_invalid_frac_t", 0.2):.0f}% invalid samples'))
+        out.append(('INFO', f'{nf} frames dropped for > {100 * m["params"].get("max_invalid_frac_t", 0.35):.0f}% invalid samples'))
     st = int(((np.asarray(r.bad_reason_t) & FRAME_BAD.get('startup', 0)) > 0).sum())
     if st:
         out.append(('INFO', f'{st} startup frames dropped (first {m["params"].get("skip_start_s", 0):g} s + early outliers)'))

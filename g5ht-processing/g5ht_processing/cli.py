@@ -155,6 +155,10 @@ def cmd_nir(args):
         from .nir import orient_check
 
         return _for_each(args, lambda ds: orient_check.apply_manual(ds, csv_path=args.from_csv, frames=args.frames))
+    if args.nir_cmd == "confocal-video":
+        from .qc import movies
+
+        return _for_each(args, lambda ds: movies.make_synced_movie(ds, force=args.force) and None)
     if args.nir_cmd == "pumps":
         from .nir import pumping
 
@@ -176,6 +180,25 @@ def cmd_roi(args):
     return _for_each(args, fn)
 
 
+def cmd_landmarks(args):
+    from .registration import landmarks as L
+
+    c = args.lm_cmd
+    if c == "select":
+        fn = lambda ds: L.select_frames(ds, n=args.n, min_gap=args.min_gap, force=args.force)
+    elif c == "export":
+        fn = lambda ds: L.export_pngs(ds, force=args.force)
+    elif c == "build":
+        fn = lambda ds: L.build(ds, force=args.force)
+    elif c == "pilot":
+        fn = lambda ds: L.run_pilot(ds, preset=args.preset, weights=args.weights,
+                                    constraints=args.constraints or L.DEFAULT_CONSTRAINTS, start=args.start,
+                                    end=args.end, warm_k=args.warm_k, threads=args.threads, force=args.force)
+    else:
+        fn = lambda ds: L.summarize(ds)
+    return _for_each(args, lambda ds: (fn(ds), None)[1])   # they return tables/paths, not status codes
+
+
 def cmd_encounter(args):
     from .preproc import annotate
 
@@ -194,9 +217,82 @@ def cmd_preprocess(args):
     from .preproc import pipeline as pp
 
     stages = [s.strip() for s in args.stages.split(",")] if args.stages else None
+    # pp.run returns the result namespace; `and None` keeps _for_each from reading it as a failure code
     return _for_each(args, lambda ds: pp.run(ds, stages=stages, overrides=args.set, reg_type=args.reg_type, tag=args.tag,
                                              force=args.force, n_jobs=args.n_jobs, figures=not args.no_figures,
-                                             save_params=args.save_params))
+                                             save_params=args.save_params) and None)
+
+
+def cmd_audit(args):
+    from .audit import run as arun
+
+    if args.audit_cmd == "status":
+        def show(ds):
+            rows = arun.status(ds, args.steps)
+            for step, name, label, done in rows:
+                print(f"  {'done   ' if done else 'MISSING'}  {step:13s} {name:22s} {label}")
+            print(f"  {sum(r[3] for r in rows)}/{len(rows)} records in {arun.audit_dir(ds)}")
+        return _for_each(args, show)
+    if args.audit_cmd == "run":
+        names = args.variant or arun.task_names(args.steps)
+        return _for_each(args, lambda ds: [arun.run_variant(ds, n, n_jobs=args.n_jobs, force=args.force) for n in names] and None)
+    if args.audit_cmd == "custom":
+        from .preproc.params import parse_overrides
+
+        ov = parse_overrides(args.set or [])
+        return _for_each(args, lambda ds: arun.run_custom(ds, ov, n_jobs=args.n_jobs, name=args.name) and None)
+    if args.audit_cmd == "report":
+        from .audit import report
+
+        return _for_each(args, lambda ds: report.run(ds, steps=args.steps, movies=not args.no_movies, force=args.force) and None)
+    raise SystemExit(args.audit_cmd)
+
+
+def cmd_labels(args):
+    from .labels import handoff
+
+    if args.labels_cmd == "import":
+        rows = handoff.import_(args.src, args.kind, dry_run=args.dry_run)
+        return 1 if any("REJECTED" in r.get("status", "") for r in rows) else 0
+    dss = _datasets(args)
+    if args.labels_cmd == "status":
+        handoff.status(dss)
+        return 0
+    if args.pending:
+        dss = handoff.pending(dss, args.kind)
+        if not dss:
+            print(f"every selected dataset already has {args.kind} labels")
+            return 0
+    handoff.export(dss, args.kind, name=args.name)
+    return 0
+
+
+def cmd_review(args):
+    from .qc import recording
+
+    if args.table:
+        df = recording.scorecard_table(_datasets(args))
+        cols = [c for c in ("dataset", "verdict", "bad_frame_frac", "pooled_ap_valid_frac", "pooled_footprint_valid_frac",
+                            "encounter_source", "labels_todo", "review_movies", "reasons") if c in df.columns]
+        import pandas as pd
+
+        with pd.option_context("display.width", 250, "display.max_rows", None, "display.max_colwidth", 70,
+                               "display.float_format", "{:.2f}".format):
+            print(df[cols].to_string(index=False))
+        if args.out:
+            df.to_csv(args.out, index=False)
+            print(f"\nwrote {args.out}")
+        return 0
+    return _for_each(args, lambda ds: recording.run(ds, force=args.force) and None)
+
+
+def cmd_review_movies(args):
+    from .qc import movies
+
+    tr = tuple(args.t_range) if args.t_range else None
+    return _for_each(args, lambda ds: movies.run(ds, fps=args.fps, n_jobs=args.n_jobs, force=args.force,
+                                                 synced=not args.no_synced, t_range=tr,
+                                                 roi=None if args.roi.lower() == "none" else args.roi) and None)
 
 
 def cmd_studio(args):
@@ -283,7 +379,10 @@ def build_parser():
     t = _dataset_args(ns.add_parser("flip", help="apply manual flips to nir_rez.h5"), None)
     t.add_argument("--from-csv", help="default <ds>/nir/orient_manual.csv")
     t.add_argument("--frames", nargs="+", type=int, help="explicit frames to flip")
-    t = _dataset_args(ns.add_parser("pumps", help="automatic pumping detection -> nir/pumps_detected.csv"), "NIR")
+    t = _dataset_args(ns.add_parser("pumps", help="automatic pumping detection -> nir/pumps_detected.csv "
+                                                  "(a diagnostic: only hand labels in nir/pumps.csv are used downstream)"), "NIR")
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(ns.add_parser("confocal-video", help="synced NIR + confocal MIP movie -> review/nir_confocal_synced.mp4"), "PREPROCESS")
     t.add_argument("--force", action="store_true")
     t = _set_arg(_dataset_args(ns.add_parser("recompute-locomotion", help="backfill locomotion/* (velocity fix)"), "PREPROCESS"))
     t.add_argument("--dry-run", action="store_true")
@@ -301,6 +400,28 @@ def build_parser():
     t.add_argument("--tag", default="")
     t = _dataset_args(rs.add_parser("check", help="overlay ROIs on the fixed frame"), "PREPROCESS")
     s.set_defaults(fn=cmd_roi)
+
+    s = sub.add_parser("landmarks", help="RFP landmarks (labelme) + landmark-constrained registration pilot")
+    ls = s.add_subparsers(dest="lm_cmd", required=True)
+    t = _dataset_args(ls.add_parser("select", help="pick volumes to label -> landmarks/frames.csv"), None)
+    t.add_argument("--n", type=int, default=60)
+    t.add_argument("--min-gap", type=int, default=5, help="min spacing (volumes) between hard picks")
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(ls.add_parser("export", help="straightened RFP MIPs -> landmarks/png/ for labelme"), None)
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(ls.add_parser("build", help="labelme json -> landmarks/landmarks.csv (z lifted)"), None)
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(ls.add_parser("pilot", help="register labelled volumes with/without landmarks"), None)
+    t.add_argument("--preset", help="elastix preset or chain (default: auto = the benchmark selection)")
+    t.add_argument("--weights", type=float, nargs="+", default=[0.01, 0.1, 1.0], help="landmark metric weights")
+    t.add_argument("--constraints", nargs="+", help="landmarks fed to elastix (rest held out)")
+    t.add_argument("--warm-k", type=int, default=0, help="also run a temporal warm start over k previous volumes")
+    t.add_argument("--start", type=int, default=0)
+    t.add_argument("--end", type=int)
+    t.add_argument("--threads", type=int)
+    t.add_argument("--force", action="store_true")
+    _dataset_args(ls.add_parser("summarize", help="pilot rows -> landmarks/pilot/summary.csv/.png"), None)
+    s.set_defaults(fn=cmd_landmarks)
 
     s = sub.add_parser("encounter", help="food-encounter label (qc/encounter.json)")
     es = s.add_subparsers(dest="enc_cmd", required=True)
@@ -339,6 +460,55 @@ def build_parser():
     s.add_argument("--section", action="append", help="limit to datasets.txt section(s)")
     s.add_argument("--disk-usage", action="store_true", help="also sum each dataset directory's size (slow)")
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("audit", help="preprocessing audit of one dataset: every step, every option (notebooks/preprocessing_audit.ipynb)")
+    aus = s.add_subparsers(dest="audit_cmd", required=True)
+    t = _dataset_args(aus.add_parser("run", help="compute variant records -> <ds>/preprocess_audit/<variant>/"), None)
+    t.add_argument("--steps", nargs="+", help="only these steps (default all; see `g5ht audit status`)")
+    t.add_argument("--variant", action="append", help="only this variant (repeatable; 'projection' = all projection variants)")
+    t.add_argument("--n-jobs", type=int, default=None)
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(aus.add_parser("custom", help="run your own combination of options as variant 'custom'"), None)
+    t.add_argument("--set", action="append", metavar="K=V", help="PreprocParams override (repeatable)")
+    t.add_argument("--name", default="custom")
+    t.add_argument("--n-jobs", type=int, default=None)
+    t = _dataset_args(aus.add_parser("report", help="comparison figures + snippet movies -> <ds>/preprocess_audit/_report/"), None)
+    t.add_argument("--steps", nargs="+")
+    t.add_argument("--no-movies", action="store_true")
+    t.add_argument("--force", action="store_true")
+    t = _dataset_args(aus.add_parser("status", help="which variant records exist"), None)
+    t.add_argument("--steps", nargs="+")
+    s.set_defaults(fn=cmd_audit)
+
+    s = sub.add_parser("labels", help="manual labels: status, export for annotation, import (roi / pumps)")
+    ls = s.add_subparsers(dest="labels_cmd", required=True)
+    _dataset_args(ls.add_parser("status", help="which datasets lack encounter / ROI / pumping labels"), "PREPROCESS")
+    t = _dataset_args(ls.add_parser("export", help="pack what the annotator needs and print the copy commands"), "PREPROCESS")
+    t.add_argument("--kind", required=True, choices=["roi", "pumps"])
+    t.add_argument("--pending", action="store_true", help="only datasets that still lack this label")
+    t.add_argument("--name", help="zip name (default <kind>_<timestamp>)")
+    t = ls.add_parser("import", help="check and install labels that came back")
+    t.add_argument("--kind", required=True, choices=["roi", "pumps"])
+    t.add_argument("--src", required=True, help="zip or folder with <dataset name>/<label files>")
+    t.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_labels)
+
+    s = _dataset_args(sub.add_parser("review", help="recording review figures + scorecard -> review/"), "PREPROCESS")
+    s.add_argument("--force", action="store_true", help="rewrite even if newer than preprocessed.zarr")
+    s.add_argument("--table", action="store_true", help="only print the scorecard table of the selected datasets")
+    s.add_argument("--out", help="with --table: also write the table to this CSV")
+    s.set_defaults(fn=cmd_review)
+
+    s = _dataset_args(sub.add_parser("review-movies", help="confocal MIP movies (z, y, x, all) + synced NIR movie -> review/"),
+                      "PREPROCESS")
+    s.add_argument("--fps", type=int, default=20, help="playback frames per second (default 20, about 10x real time)")
+    s.add_argument("--n-jobs", type=int, default=None)
+    s.add_argument("--force", action="store_true")
+    s.add_argument("--no-synced", action="store_true", help="skip the NIR + confocal side-by-side movie")
+    s.add_argument("--roi", default="nerve_ring", help="ROI of the extra x-view movie mip_x_<roi>.mp4, written when "
+                                                       "roi.tif has that label (default nerve_ring; 'none' to skip)")
+    s.add_argument("--t-range", nargs=2, type=int, metavar=("START", "STOP"), help="only these volumes (quick test)")
+    s.set_defaults(fn=cmd_review_movies)
 
     s = sub.add_parser("benchmark", help="registration benchmark: `g5ht benchmark -- <subcommand> ...` (see registration/README)")
     s.set_defaults(fn=cmd_benchmark)

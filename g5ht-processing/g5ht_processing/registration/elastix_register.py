@@ -19,6 +19,8 @@ worm masks' signed-distance maps and starts the intensity stages from that trans
 """
 from __future__ import annotations
 
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 
@@ -27,7 +29,7 @@ from scipy import ndimage as ndi
 
 from ..common.elastix import (GFP, RFP, apply_transform, concat_transforms, default_threads, set_threads,  # noqa: F401
                               to_image as _image, to_parameter_object, with_params as _with_params)
-from .elastix_presets import mask_stage_maps, parse_preset, preset_maps, uses_physical_spacing
+from .elastix_presets import maps_use_landmarks, mask_stage_maps, parse_preset, preset_maps, uses_physical_spacing
 
 
 @dataclass
@@ -98,9 +100,20 @@ def deformation_diagnostics(transform, shape_zyx, spacing_xyz=None):
     return det, disp / sp
 
 
+def write_point_file(path, points_xyz):
+    """Write an elastix point-set file of physical (x, y, z) coordinates (um)."""
+    pts = np.atleast_2d(np.asarray(points_xyz, float))
+    with open(path, "w") as f:
+        f.write(f"point\n{len(pts)}\n")
+        for p in pts:
+            f.write(" ".join(f"{v:.4f}" for v in p) + "\n")
+    return path
+
+
 def register_volume(fixed, moving, fixed_mask_yx, moving_mask_yx, preset="baseline", *,
                     spacing_xyz=None, threads=None, initial_transform=None, maps=None,
-                    diagnostics=True, warp_mask=True, log_to_console=False):
+                    diagnostics=True, warp_mask=True, log_to_console=False,
+                    fixed_points_xyz=None, moving_points_xyz=None):
     """Register ``moving`` to ``fixed`` (both (Z, 2, Y, X)) using RFP; apply to both channels.
 
     Args:
@@ -117,6 +130,9 @@ def register_volume(fixed, moving, fixed_mask_yx, moving_mask_yx, preset="baseli
         diagnostics: also compute the Jacobian determinant and displacement field.
         warp_mask: also carry the moving mask through the transform (nearest neighbour) ->
             ``RegResult.moving_mask_reg``.
+        fixed_points_xyz, moving_points_xyz: (N, 3) corresponding landmarks in physical (x, y, z)
+            um (voxel index x spacing), row i of one matching row i of the other. Required by
+            ``_lm<w>`` presets (corresponding-points metric); ignored by every other preset.
 
     Returns:
         RegResult
@@ -174,7 +190,21 @@ def register_volume(fixed, moving, fixed_mask_yx, moving_mask_yx, preset="baseli
     # itk-elastix 5.4.5. Threads are limited by set_threads() + MaximumNumberOfThreads instead.
     if initial_transform is not None:
         kw["initial_transform_parameter_object"] = initial_transform
-    _, tp = itk.elastix_registration_method(img(f_rfp), img(m_rfp), parameter_object=po, **kw)
+    with tempfile.TemporaryDirectory(prefix="g5ht_lm_") as tmp:
+        if maps_use_landmarks(maps):
+            if fixed_points_xyz is None or moving_points_xyz is None:
+                raise ValueError(f"{preset!r} uses landmarks: pass fixed_points_xyz and moving_points_xyz")
+            if len(fixed_points_xyz) != len(moving_points_xyz) or len(fixed_points_xyz) == 0:
+                raise ValueError("fixed/moving landmark sets must be non-empty and the same length")
+            from .data import DEFAULT_SPACING_XYZ
+            # points are in um; unit-spacing presets (baseline_unit) work in voxel indices
+            unit = np.ones(3) if spacing_xyz is not None else np.asarray(DEFAULT_SPACING_XYZ, float)
+            kw["fixed_point_set_file_name"] = write_point_file(os.path.join(tmp, "fixed.txt"),
+                                                               np.asarray(fixed_points_xyz, float) / unit)
+            kw["moving_point_set_file_name"] = write_point_file(os.path.join(tmp, "moving.txt"),
+                                                                np.asarray(moving_points_xyz, float) / unit)
+            info["n_landmarks"] = len(fixed_points_xyz)
+        _, tp = itk.elastix_registration_method(img(f_rfp), img(m_rfp), parameter_object=po, **kw)
     # itk-elastix already prepends the initial transform's maps to `tp` (verified), so `tp` is the
     # full chain; concatenating the initial transform again would apply it twice.
     # The output grid is always the original (Z, Y, X) grid, also for ``_iso`` (no downsampling step).

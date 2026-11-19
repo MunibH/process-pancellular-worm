@@ -32,6 +32,8 @@ STEPS = {
                           doc="confocal steps 8-11 (orient, warp, fixed frame, elastix) serially per dataset"),
     "register":      dict(cmd=["register"], section="STAGE2", time="4:00:00", cpus=16, mem="32G", gpus="none", chunk=50,
                           doc="step 11 only, as an array over chunks of 50 volumes per dataset (fast path after stage2 --steps 8 9 10)"),
+    "landmark-pilot": dict(cmd=["landmarks", "pilot"], section="LANDMARKS", time="6:00:00", cpus=16, mem="32G", gpus="none", chunk=50,
+                          doc="landmark-registration pilot on labelled volumes, chunks of 50 volumes (use --nd2; needs landmarks/landmarks.csv)"),
     "wholistic":     dict(cmd=["wholistic"], section="WHOLISTIC", time="2:00:00", cpus=16, mem="32G", gpus="h100:1",
                           doc="WHOLISTIC fine-tuning of registered_elastix/ (external env, GPU)"),
     "zarr":          dict(cmd=["zarr"], section="MAKE_ZARR", time="0:30:00", cpus=4, mem="10G", gpus="none", partition=CPU_PARTITIONS,
@@ -44,6 +46,16 @@ STEPS = {
                           doc="per-dataset QC figures/metrics/movies -> validation/"),
     "preprocess":    dict(cmd=["preprocess"], section="PREPROCESS", time="2:00:00", cpus=8, mem="64G", gpus="none", partition=CPU_PARTITIONS,
                           doc="extract + signal -> preprocess/preprocessed.zarr (use -- --stages signal for stage B only: 1h/24G)"),
+    "review":        dict(cmd=["review"], section="PREPROCESS", time="0:20:00", cpus=2, mem="16G", gpus="none", partition=CPU_PARTITIONS,
+                          doc="recording review figures + scorecard -> review/ (after preprocess)"),
+    "review-movies": dict(cmd=["review-movies"], section="PREPROCESS", time="1:00:00", cpus=8, mem="24G", gpus="none", partition=CPU_PARTITIONS,
+                          doc="confocal MIP movies (z / y / x / all) + synced NIR movie -> review/ (after preprocess)"),
+    "audit":         dict(cmd=["audit", "run"], section="AUDIT", time="0:40:00", cpus=8, mem="80G", gpus="none", partition=CPU_PARTITIONS,
+                          doc="preprocessing audit: one task per variant (use --nd2; `-- --steps a b` to limit) -> preprocess_audit/"),
+    "audit-custom":  dict(cmd=["audit", "custom"], section="AUDIT", time="0:40:00", cpus=8, mem="80G", gpus="none", partition=CPU_PARTITIONS,
+                          doc="audit: your own combination of options as variant 'custom' (use --nd2 and `-- --set k=v ...`)"),
+    "audit-report":  dict(cmd=["audit", "report"], section="AUDIT", time="0:40:00", cpus=8, mem="32G", gpus="none", partition=CPU_PARTITIONS,
+                          doc="audit comparison figures + snippet movies (after `audit`; use --nd2 and --after JOBID)"),
     "roi-quantify":  dict(cmd=["roi", "quantify"], section="PREPROCESS", time="0:30:00", cpus=4, mem="16G", gpus="none", partition=CPU_PARTITIONS,
                           doc="ROI traces from preprocessed.zarr -> quantified_roi.csv"),
 }
@@ -111,9 +123,22 @@ def main(args):
                 print("Nothing to submit (every dataset skipped: verdict 'none' or stale benchmark).")
                 return 0
 
+    audit_tasks = None
+    if args.step == "audit" and "--variant" not in extra:      # one array task per variant
+        from ..audit.run import task_names
+
+        steps = None
+        if "--steps" in extra:
+            i = extra.index("--steps")
+            j = next((k for k in range(i + 1, len(extra)) if extra[k].startswith("--")), len(extra))
+            steps, extra = extra[i + 1:j], extra[:i] + extra[j:]
+        audit_tasks = task_names(steps)
+
     lines = []
     for d in datasets:
-        if spec.get("chunk"):
+        if audit_tasks:
+            lines += [f"{d} --variant {n}" for n in audit_tasks]
+        elif spec.get("chunk"):
             for s, e in _chunks(Dataset(d), spec["chunk"]):
                 lines.append(f"{d} --start {s} --end {e}")
         else:
