@@ -59,6 +59,19 @@ def read_parameter_file(path):
     return po
 
 
+def write_parameter_file(po, path):
+    """Write an ``itk.ParameterObject`` to an elastix parameter text file.
+
+    Called through the class so the same line works across itk-elastix versions: older builds
+    exposed ``WriteParameterFile(po, path)`` as a static method, newer ones (>= 0.25) as a bound
+    ``po.WriteParameterFile(path)``, where the legacy ``po.WriteParameterFile(po, path)`` spelling
+    raises ``TypeError`` (three arguments once ``self`` is bound).
+    """
+    import itk
+
+    itk.ParameterObject.WriteParameterFile(po, str(path))
+
+
 def with_params(transform, **params):
     """Copy of a transform chain with ``params`` (key -> list[str]) set in every map."""
     import itk

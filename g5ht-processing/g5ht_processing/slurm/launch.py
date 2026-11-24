@@ -26,7 +26,8 @@ CPU_PARTITIONS = "ou_bcs_normal,mit_normal"
 
 # step -> cli command tokens + Slurm defaults (+ which datasets.txt section it reads by default)
 STEPS = {
-    "stage1":        dict(cmd=["stage1"], section="STAGE1", time="5:00:00", cpus=32, mem="32G", gpus="none",
+    # 64G: one channel-alignment worker peaks at ~1.9 GB, so 32 of them need ~60 GB (32G got them OOM-killed)
+    "stage1":        dict(cmd=["stage1"], section="STAGE1", time="5:00:00", cpus=32, mem="64G", gpus="none",
                           doc="confocal steps 1-7 (shear, channel, bleach, MIP, z-select, segment, spline); add --gpus h100:1 to segment on a GPU"),
     "stage2":        dict(cmd=["stage2"], section="STAGE2", time="20:00:00", cpus=32, mem="32G", gpus="none",
                           doc="confocal steps 8-11 (orient, warp, fixed frame, elastix) serially per dataset"),

@@ -9,10 +9,12 @@ that explains and shows the results. Data loading comes from `g5ht-processing` (
 Contents: [Setup](#setup) · [Layout](#layout) · [The worm registry](#the-worm-registry) · [Caches and figures](#caches-and-figures) ·
 [Running studies](#running-studies) · [Studies](#studies): 00 QC · 01 artifacts · 02 dimred · 03 normalisation/decoding ·
 04 spatiotemporal · 05 kernel decoding · 06 spatial information · 07 reversal GLM · 08 state decoding · 09 flow ·
-10 flow methods · 11 neural PDE · 12 groups · 13 volume visualisations · 14 SNR map · 15 global signal 1-D · 16 kinematics · 17 behaviour states · 18 nose bending · 19 signal vs behaviour · 20 flow dynamics · 21 flow with a rate term · 22 common A-P axis · [Legacy](#legacy) · [Tests](#tests) ·
+10 flow methods · 11 neural PDE · 12 groups · 13 volume visualisations · 14 SNR map · 15 global signal 1-D · 16 kinematics · 17 behaviour states · 18 nose bending · 19 signal vs behaviour · 20 flow dynamics · 21 flow with a rate term · 22 common A-P axis · 23 nerve-ring section · 24 build caches · 25 recording QC · [Legacy](#legacy) · [Tests](#tests) ·
 [Caveats](#caveats)
 
 ## if you re-ran preprocessing in g5ht-processing:
+
+**Notebook 24 (`notebooks/24_build_caches.ipynb`, or `g5ht-analysis caches`) now does this:** its status table marks every cache that is older than the product as stale and rebuilds it in the right order. The manual list below is kept for reference.
 
 Commands, in order
 
@@ -67,6 +69,9 @@ g5ht_analysis/
   nose/       20 Hz nose bending angle (signed / |deg|), amplitude, frequency (Hilbert / spectral / zero crossings), NIR overlays and movies
   sigbeh/     notebook 19: S and the A-P kymograph vs velocity, speed, v_posture envelope, pumping, nose bending (self-contained analyses + figures)
   apalign/    notebook 22: hand-matched landmarks -> piecewise-linear map of each worm's A-P axis onto worm001's; interactive tool + before / after validation
+  nralign/    notebook 23: nerve-ring cross-section (M-L x D-V) on a common frame: A-P band + ring fit per worm (interactive tool), ring map onto worm001, signal sections pre / post encounter
+  caches/     notebook 24: one ordered list of every cache step of notebooks 15-23 and 25 (status: ok / stale / missing / blocked; build)
+  recqc/      notebook 25: recording QC of every preprocessed dataset (checks, full-recording figures, decision tool); the saved decision is common/usable.py
   pde/        neural reaction-diffusion fits; the 1-D geometry model (legacy input)
   legacy/     verbatim pre-preprocessed.zarr code + catalogue (legacy/README.md)
   slurm/      generic launcher + per-task runner · cli.py · make_figures.py · import_caches.py
@@ -109,6 +114,8 @@ one of the default flow worms. `from g5ht_analysis.common import registry`: `reg
 | sigbeh | `sigbeh/` | summary/<worm>_behaviours.csv (one row per behaviour), _events.csv (one row per bout kind), _signal.csv (zigzag rises / falls); pooled-analysis files _falls / _fallrev / _revloc / _frames / _coherence .csv, _hazard / _fallstack .npz |
 | flowdyn | `flowdyn/` | <worm>_flow.npz (input frames, centred + past-only field, mask, behaviour table), <worm>_models.npz (apparent flow of the no-transport models), <worm>_source.npz / _source_models.npz (fits with a gain / loss term, notebook 21), <worm>_{events,sources,sinks,cycles,summary,signatures,models,model_positions,latency,verdict,decay_rate_ap}.csv; movies in `movies/flowdyn/` |
 | apalign | `apalign/` | <worm>_anat.npz (RFP z-max image, 1-D RFP A-P profile, valid columns, anterior tissue edge). The hand-placed landmarks are NOT in the cache: `<dataset>/landmarks/ap_landmarks.json` |
+| nralign | `nralign/` | <worm>_xsec.npz (signal over the nerve-ring band: mean and max (T, 39, 66), valid-voxel count, time, the band it was cut from). Hand-made bands and rings are NOT in the cache: `<dataset>/landmarks/nr_landmarks.json` |
+| recqc | `recqc/` | <dataset>.npz (per-volume traces, 20 Hz behaviour, projections, kymographs, check inputs; ~5 MB) and kin/<dataset>.npz (the recording's own 20 Hz kinematics, registered or not). The decision is NOT in the cache: `<dataset>/qc/usable.json` |
 
 The cache root is `cache/` (`G5HT_ANALYSIS_CACHE` overrides it; the old per-study variables `FLOW_CACHE_DIR`,
 `KD_CACHE_DIR`, `NPDE_CACHE_DIR`, `ST_CACHE_DIR`, `SI_CACHE_DIR`, `SG_CACHE_DIR` still work). File names are the
@@ -765,6 +772,166 @@ Tests: `tests/test_apalign.py`: the map recovers a known piecewise stretch, inva
 point numbering / bounds / review; and the tool itself driven headless on fake anatomy in a temporary folder (adding
 a reference point renumbers and old files stay valid, drags stop at neighbours, undo / redo, two-step reference
 deletion, review flags, guesses never saved silently, damaged file reported).
+
+### 23 The nerve ring in cross-section — `notebooks/23_nerve_ring_section.ipynb` (`nralign/`)
+
+Notebook 22 aligns worms along A-P. This study aligns them in the other two axes, in the cross-section through the
+nerve ring: M-L (= imaging depth z, 39 slices x 1.08 µm) and D-V (rows). Per worm the user picks the A-P **band**
+of the nerve ring and fits a **ring** (donut) to the section through it: a centre plus right / bottom / left / top
+of the inner edge and of the outer edge. Two worms are matched by ring coordinates (angle θ, normalised radius ρ:
+0 centre, 1 inner edge, 2 outer edge). The purpose is the distribution and spread of the signal in the ring before
+vs after the encounter.
+
+| module | what |
+|---|---|
+| `config.py` | `load` (reference, worms, `landmark_dir`, `ap_landmark_dir`, `cache_dir`), `band`, `ring` (guess radii, unrolled grid), `signal` (`project` mean / max, `min_voxels`, pre / post windows, `scale`, `require_encounter`), `style` |
+| `ring.py` | pure numpy. `Ring` (centre, 4 inner + 4 outer radii; `to_polar`, `from_polar`, `moved` with limits, `flipped`, `recentred`), `RingMap(target, reference, dv_flip)` (`to_ref`, `to_target`, `scales`), `sample` (NaN-aware bilinear), `warp_section`, `unroll`, `ring_coords`, `zone_means`, `leave_one_out` |
+| `data.py` | `load_record` / `save_record` (`nr_landmarks.json`), `predicted_band` (through the notebook-22 A-P map), `review_reasons`, `status`, `load_map` / `load_maps`, `load_volume`, `section`, `extract` (signal cache), `load_signal`, `stack` |
+| `tool.py` | `nr_align_tool(cfg)`: ipympl tool, needs `%matplotlib widget` |
+| `figures.py` | `fig_bands`, `fig_sections`, `fig_ring_geometry` (+ `loo_table`), `fig_anatomy_mean`, `fig_signal_maps`, `fig_signal_mean`, `fig_polar_kymo` (radial / angular), `fig_radial_profiles`, `fig_zone_traces`, `fig_similarity` |
+
+```bash
+g5ht-analysis nralign                                     # band / ring / signal-cache state per worm
+g5ht-analysis slurm nralign --stage extract --all-worms   # cut the signal sections (~10 s, 0.5 GB per worm)
+g5ht-analysis nralign --stage figures                     # every figure -> figures/nralign/
+```
+
+**The tool.** Top row: worm001 and the shown worm from the side with their band (two draggable lines). Bottom row:
+worm001's section with its ring, the shown worm's section with its ring, and a magenta / green check of the worm
+mapped onto worm001.
+- Reference first: with nothing saved, `edit reference` is ticked; set worm001's band, fit its ring, `save
+  reference`. A target cannot be saved while worm001's ring is a starting guess.
+- Band of a target: starts as worm001's band through the worm's notebook-22 A-P map (dashed, `predicted`, follows
+  worm001's band); dragging a line makes it `manual`; `band: follow A-P map` reverts. No A-P map = a copy of
+  worm001's px positions, with a warning.
+- Ring: side handles move along their own axis only and stop at the other edge; the cross moves the whole ring;
+  outer handles may sit up to 12 µm outside the image (ring cut by the image edge). `centre on inner edge` recentres
+  without moving handles. A new worm starts with worm001's shape on its own tissue centroid: a guess, flagged until
+  a handle moves or `accept ring` is pressed.
+- Tags `·` new, `✓` done, `!` needs a look, `*` unsaved; `next to do`; undo / redo; arrow keys nudge; atomic saves
+  with `.bak`; errors shown in the tool. Every action is a method (`set_band`, `follow_map`, `move`, `recentre`,
+  `accept`, `reset`, `save`, `save_reference`, ...).
+
+**Decisions and pitfalls.**
+- Polar map, not two independent 1-D stretches: separable stretches misplace the ring on the diagonals. Between the
+  4 sides each edge follows a quarter ellipse. Angles are kept: there is no roll correction (a rolled worm would
+  show as a pattern rotated in θ).
+- Frames: rings are stored in the RAW image frame (µm); the ALIGNED frame applies the worm's D-V flip
+  (dv -> 72 - dv). The flip lives only in notebook 22's `ap_landmarks.json`; changing it there does not invalidate
+  saved rings. `RingMap` holds aligned rings plus `dv_flip`, and `warp_section` / `unroll` / `ring_coords` take RAW
+  arrays and do the flip in coordinates (the product grid covers 71.28 of the 72 µm, so arrays are never reversed).
+- M-L is imaging depth, not anatomical left / right, and deep slices are dimmer: left-right differences are
+  optical until shown otherwise.
+- A ring saved without being adjusted has `ring_guess: true` and gives no map (`data.usable`).
+- Review flags (`data.review_reasons`): ring not fitted / still a guess; band moved since the ring was fitted
+  (`ring_band_px`); a `predicted` band that is no longer where the A-P map puts worm001's band.
+- Signal sections are cached per worm, keyed by the band they were cut from: a moved band makes the cache `stale`
+  and `stack` then skips the worm (rerun `extract`). Both `mean` and `max` over the band are cached; analyses
+  default to `mean` (max of a noisy ratio is biased upward); anatomy images use max.
+- Only `valid_mask` voxels enter, and a section pixel needs `signal.min_voxels` (2) of them: rim pixels on one
+  voxel are noisy. Much of the section is therefore empty (grey), differently per worm; averages show worms per
+  pixel and need `signal.min_worms`.
+- After alignment the 8 handles coincide by construction. Accuracy = leave-one-out (one radius from the other three
+  of its edge). The RFP comparison is not independent of the fit; the signal comparison is.
+- Unrolled (θ, ρ) views and zone traces need only each worm's own ring, no resampling onto worm001.
+- ctrl002, ctrl003, ctrl005 have no encounter label (left out unless `signal.require_encounter=False`); ctrl001 is
+  excluded from averages.
+
+Tests: `tests/test_nralign.py`: ring coordinates round-trip and the map sends handles onto handles; limits;
+a ring-bound pattern lands on the reference ring after warping (with and without D-V flip), NaN stays NaN; the tool
+driven headless (band follows the A-P map, clamped drags, undo, raw-frame saving, review flags, guess saved as
+guess, damaged file reported); and extract -> stack on fake data.
+
+### 24 Build every cache — `notebooks/24_build_caches.ipynb` (`caches/`)
+
+One place for every cache that notebooks 15-23 and 25 read. `caches/steps.py` holds an ordered list of `Step`s
+(worm tables → kinematics → pooled eigenworms → [behaviour states] → sigbeh summaries → flow (estimate, analyze,
+decays, rate-term fit) → A-P anatomy → nerve-ring sections → recording-QC caches → [exports]). Each step knows its
+items (worm, flow worm, recording, (model, K), or "all"), its outputs, its inputs and the plain function that builds
+it (called directly, not through `main()`: some `main()`s switch matplotlib to Agg).
+
+```bash
+g5ht-analysis caches                                   # status of every step
+g5ht-analysis caches --stage detail --step sigbeh      # one row per item
+g5ht-analysis caches --stage build [--step kin basis] [--worm worm001] [--force] [--optional] [--heavy]
+g5ht-analysis slurm caches --stage build               # the same as one Slurm job
+```
+
+- **States of an item:** ok / stale / missing / blocked. Stale = an input is newer than an output, judged by file
+  times (the product's `created_at` for the preprocessed zarr), or a cache made with other settings (flow: compared
+  parameter by parameter without loading the flow; nerve ring: cut from another band). Rebuilding an upstream cache
+  therefore marks everything downstream stale, on purpose. Blocked = a hand-made file is missing (nerve-ring band).
+- **Behaviour of the recording (step `beh`, notebook §2b; added 2026-11-20).** Not a cache and not built here:
+  it is made by `g5ht-processing` (`g5ht slurm nir`, then `g5ht slurm preprocess -- --stages signal`, which writes
+  `beh_*` into the product). `behaviour(ctx)` lists per worm the raw NIR file (`<date folder>/<dataset>.h5`), the
+  NIR results, the sync file and `beh_velocity` in the product; `submit_behaviour(ctx, dry_run=True)` submits the
+  two chained Slurm jobs for worms in state missing (`g5ht-analysis caches --stage behaviour [--submit]`). A worm
+  with no raw NIR file is blocked there, and through `Step.needs` in worms / kin / sigbeh / st_summary / g1d / nose
+  (`detail` has a `why` column; `run` prints the reason and skips). Before this, such a worm gave
+  `KeyError: 'velocity'` in the worm tables and `cache/worms/<worm>.npz missing` in sigbeh. A raw file whose name
+  differs only in the date (acquisition typo) is reported with the `ln -s` that would expose it.
+- **Optional steps** (`kind` = optional; built only with `RUN_STATES` / `RUN_OPTIONAL` in the notebook, `--optional`
+  or `--step` on the command line): the whole behaviour-state chain of notebook 17 (`st_*`; the HMM fits also need
+  `heavy`), and two exports nothing reads (global1d event tables, nose arrays). The user's call (2026-11-20): the
+  states analysis is optional always.
+- **Login-node guard:** `run` raises without a Slurm job (`SLURM_JOB_ID`) unless `allow_login`; the status tables work
+  anywhere. Note that an interactive Slurm session counts as a compute node: executing the notebook there builds.
+- **Flow settings:** one flow cache per worm, tied to `flow.*`. `Ctx.flow_settings` defaults to notebook 20's
+  (`sigma_xy=0.1, sigma_d=1.0, erode_px=1, lowpass_hz=0.2, denoise='rate'`); notebook 21 asks for the package
+  defaults and so refuses that cache until the two notebooks agree. The rate-term fit uses notebook 21's `SourceCfg`
+  (`Ctx.source_settings`), not the command line's.
+- `_st_fits` lists the (model, K) fits that exist on disk (the configured grid only for a model with none), so a
+  deliberately smaller grid is not reported missing.
+- `common.usable.fingerprint` is memoised for 60 s (`fresh=True` bypasses): the status tables ask for it per item.
+- Notebooks 15-23 carry a one-line pointer to this notebook; their own cache cells are untouched.
+
+Tests: `tests/test_caches.py` (missing → ok → stale by file times, downstream staleness, failures do not stop the
+rest, heavy and login guards, flow-settings comparison).
+
+### 25 Recording QC and the usable decision — `notebooks/25_recording_qc.ipynb` (`recqc/`, `common/usable.py`)
+
+Supersedes notebook 00 as the place to judge a recording (00 stays for interactive digging). Covers every dataset of
+a `datasets.txt` section (default PREPROCESS, 43), registered in `worms.csv` or not.
+
+| module | what |
+|---|---|
+| `common/usable.py` | the decision file `<dataset>/qc/usable.json`: `verdict` (usable / not_usable / unsure), `aspects` (signal, locomotion, posture_nose, pumping, encounter), `t_range_s`, `reasons`, `note`, `fingerprint`; `load` / `save` / `table`; `Decision.ok(aspect)`; `REASONS` |
+| `common/registry.py` | `usable(aspect=None, include_unreviewed=True)`, `decision(name)`, `by_group(..., usable_only=False, aspect=None)`: opt-in, defaults unchanged |
+| `recqc/config.py` | `load` (section, datasets, `decision_dir`, `cache_dir`), `check` (every threshold), `view`, `style` |
+| `recqc/data.py` | `recordings`, `prerequisites` (what exists + the command that fixes it), `build` → `cache/recqc/<dataset>.npz`, `load` → `Bundle`, `cache_state` |
+| `recqc/checks.py` | `run` → list of `Check` (aspect, item, ok / warn / fail / info / na, value, rule, meaning), `suggest`, `summary` |
+| `recqc/figures.py` | `fig_space`, `fig_quality_maps`, `fig_signal_maps`, `fig_imaging`, `fig_signal`, `fig_behaviour`, `fig_tracking`, `fig_zoom`, `fig_coupling` (`PANELS`); `cohort_table`, `fig_contact` |
+| `recqc/tool.py` | `review_tool(cfg)`: ipywidgets decision tool (works with inline matplotlib) |
+
+```bash
+g5ht-analysis recqc                          # prerequisites + decision per recording
+g5ht-analysis slurm recqc --stage build      # QC caches (one job; ~5 s per recording)
+g5ht-analysis recqc --stage figures --dataset worm001
+```
+
+**Decisions and pitfalls.**
+- The automatic checks are a guide. `suggest`: not usable when a signal check fails; unsure when the encounter fails
+  or a key check warns (`KEY_CHECKS`); else usable. Thresholds were calibrated on the 43 recordings of 2026-11-20
+  (suggestion = not usable exactly for the 6 scorecard FAILs); the null-region warning sits at ×5 because typical
+  recordings are at ×2-4. The local registration score has no absolute scale (worm001's median is 0.77 and it is a
+  good recording): the registration check uses the fraction of volumes flagged `zncc`, not a score threshold.
+- A decision stores a fingerprint (product `created_at`, schema, volumes, encounter volume, NIR format). When it no
+  longer matches, the decision is kept and flagged stale (`!` in the tool); saving again confirms it.
+- `not_usable` saves all aspects off; `usable` needs at least one aspect; `not_usable` / `unsure` need a reason or
+  a note. The usable time range (s from the recording start) is stored and returned, not applied anywhere yet.
+- The QC keeps its own kinematics files (`cache/recqc/kin/`), re-read from the NIR results whenever they or the
+  product's volume clock change. It deliberately does not read `cache/kinematics/<worm>.npz`: on 2026-11-20 six of
+  those had a different volume count than the re-preprocessed product.
+- All QC figures use seconds from the recording START (the whole recording is under review); other notebooks use
+  seconds from the encounter. Motion energy and P(move) are scaled on the whole recording here (notebook 19: on
+  the post-encounter window), so compare recordings on the rad/s and µm/s rows.
+- `build` never reads the 4-D movie: S, maps and snapshots come from `zmip`; projections from the static volumes.
+- `kinematics.posture.to_volumes` used to raise when no frame of a recording was valid; it now returns NaN.
+- Old NIR files (format 1) are read with `allow_v1` so the recording can be reviewed; the velocity check fails.
+- Group of an unregistered recording is parsed from its name (gfprfp → gfp, ADF-TeTx / ADFT → adft, NSMT → nsmt).
+
+Tests: `tests/test_recqc.py` (decision round trip, staleness, registry filters with unchanged defaults, checks on
+synthetic recordings, the tool driven headless incl. every tab, cohort table).
 
 ## Legacy
 

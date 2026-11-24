@@ -7,6 +7,8 @@
     fig_leave_one_out(A, cfg)   error of each landmark when it is left out of the map (the accuracy number)
     fig_kymo_grid(S, cfg)       each worm's A-P kymograph before (top) and after (bottom)
     fig_mean_kymo(S, cfg)       across-worm average kymograph before | after | difference | worms per bin
+    fig_region_traces(A, S, cfg)  reference RFP image with its points + mean ± s.e.m. time series of each region
+    region_traces(S, cfg)       the numbers behind fig_region_traces
     fig_similarity(A, S, cfg)   pairwise similarity between worms before vs after
     similarity_table(A, S)      the numbers behind fig_similarity
 
@@ -386,6 +388,140 @@ def fig_mean_profiles(S: dict, cfg: Config, windows=((-60, 0), (0, 120), (120, 4
         a.set_xlabel('A-P position (µm, anterior left)')
     fig.tight_layout()
     return _save(fig, 'mean_profiles', cfg)
+
+
+# ----------------------------------------------------------------------------- regions between points
+def region_traces(S: dict, cfg: Config, group: str = 'g5ht') -> dict:
+    """Time series of every region between two neighbouring reference points, on the reference axis.
+
+    A region "1-2" is the product columns whose centre lies between point 1 and point 2 of the reference worm.
+    Each worm's trace is the mean of its mapped kymograph (``S['after']``) over those columns.
+
+        names             worms of ``group`` in S                 t (Tg,)  s from the encounter
+        regions           [{'label': '1-2', 'a': '1', 'b': '2', 'lo_um', 'hi_um', 'n_col'}, ...] anterior first
+        per_worm (R, W, Tg)   one trace per region and worm
+        mean, sem (R, Tg)     across worms (s.e.m. = s.d. with ddof 1 / sqrt(n)); NaN where fewer than
+                              ``cfg.kymo.min_worms`` worms have data
+        n (R, Tg)             worms contributing"""
+    ref_lm = AD.load_landmarks(cfg.load.reference, cfg) or {}
+    ids = sorted(ref_lm, key=lambda k: ref_lm[k])
+    idx = [i for i, g in enumerate(S['groups']) if g == group]
+    X = S['after'][idx] if idx else np.zeros((0, len(S['t']), len(S['x_um'])))
+    x = S['x_um']
+    regions, per = [], []
+    for a, b in zip(ids[:-1], ids[1:]):
+        lo, hi = ref_lm[a] * PX_UM, ref_lm[b] * PX_UM
+        sel = (x >= lo) & (x < hi)
+        regions.append({'label': f'{a}-{b}', 'a': a, 'b': b, 'lo_um': lo, 'hi_um': hi, 'n_col': int(sel.sum())})
+        per.append(_nan(np.nanmean, X[:, :, sel], axis=2) if sel.any() else np.full(X.shape[:2], np.nan))
+    per = np.array(per).reshape(len(regions), *X.shape[:2])
+    n = np.isfinite(per).sum(1)
+    mean = _nan(np.nanmean, per, axis=1) if per.size else np.zeros((len(regions), len(S['t'])))
+    sem = (_nan(np.nanstd, per, axis=1, ddof=1) / np.sqrt(np.maximum(n, 1)) if per.shape[1] > 1
+           else np.full(mean.shape, np.nan))
+    mean = np.where(n >= cfg.kymo.min_worms, mean, np.nan)
+    sem = np.where(n >= cfg.kymo.min_worms, sem, np.nan)
+    return {'names': [S['names'][i] for i in idx], 'group': group, 't': S['t'], 'regions': regions,
+            'per_worm': per, 'mean': mean, 'sem': sem, 'n': n}
+
+
+def _region_colors(regions, colors):
+    """One colour per region: halfway between the colours of its two points."""
+    return [tuple((np.array(colors.get(r['a'], (0, 0, 0, 1))) + np.array(colors.get(r['b'], (0, 0, 0, 1)))) / 2)
+            for r in regions]
+
+
+def fig_region_traces(A: dict, S: dict, cfg: Config, group: str = 'g5ht', smooth_s: float = 0.0,
+                      offset: float = 0.0, zoom_pre_s: float = 20.0, zoom_post_s: float = 60.0):
+    """Top: the reference worm's RFP image with its numbered points, and a coloured bar marking each region
+    between two neighbouring points. Bottom: for each region, the mean across the worms of ``group`` of the
+    region's time series on the reference axis (band = s.e.m. across worms), in the colour of its bar. Third
+    panel: the same mean lines zoomed in around the encounter, without the s.e.m. bands. Small last panel: the
+    number of worms that contribute to the mean at each time point (one line per region).
+
+    ``zoom_pre_s``, ``zoom_post_s``: the zoomed panel runs from this many seconds before to this many seconds
+    after the encounter.
+
+    ``smooth_s``: running mean over this many seconds, applied to each worm's trace before averaging (0 = none).
+    ``offset``: vertical shift between successive regions, in signal units (0 = all on one baseline)."""
+    plt = _plt(cfg)
+    ref = cfg.load.reference
+    R = region_traces(S, cfg, group)
+    if not R['regions']:
+        return _empty(plt, f'{ref} needs at least two points to define a region')
+    if len(R['names']) < cfg.kymo.min_worms:
+        return _empty(plt, f'an average needs at least {cfg.kymo.min_worms} labelled worms of group {group!r}')
+    per = R['per_worm']
+    if smooth_s > 0 and len(R['t']) > 1:
+        k = max(int(round(smooth_s / (R['t'][1] - R['t'][0]))), 1)
+        ker = np.ones(k)
+        ok = np.isfinite(per)
+        num = np.apply_along_axis(np.convolve, -1, np.where(ok, per, 0.0), ker, 'same')
+        den = np.apply_along_axis(np.convolve, -1, ok.astype(float), ker, 'same')
+        per = np.where(ok & (den > 0), num / np.maximum(den, 1), np.nan)
+    n = np.isfinite(per).sum(1)
+    mean = np.where(n >= cfg.kymo.min_worms, _nan(np.nanmean, per, axis=1), np.nan)
+    sem = np.where(n >= cfg.kymo.min_worms, _nan(np.nanstd, per, axis=1, ddof=1) / np.sqrt(np.maximum(n, 1)), np.nan)
+
+    colors = _lm_colors(cfg, plt)
+    rcol = _region_colors(R['regions'], colors)
+    fig, (a0, a1, a2, a3) = plt.subplots(4, 1, figsize=(cfg.style.width, 12.4), height_ratios=(1, 1, 1, 0.4))
+    img = A['mip_after'].get(ref) if ref in A['mip_after'] else None
+    if img is not None:
+        a0.imshow(img, extent=(0, N_NATIVE * PX_UM, 200 * PX_UM, 0), aspect='auto', cmap='gray', vmin=0, vmax=1)
+    _ref_lines(a0, A['ref_landmarks'], colors, label=True, lw=1.3, alpha=1.0)
+    for r, c in zip(R['regions'], rcol):
+        a0.axvspan(r['lo_um'], r['hi_um'], ymin=0.0, ymax=0.07, color=c, lw=0)
+    a0.set_xlim(0, N_NATIVE * PX_UM)
+    a0.set_yticks([])
+    a0.set_ylabel(ref, rotation=0, ha='right', va='center')
+    a0.set_xlabel(f'A-P position on the {ref} axis (µm, anterior left)')
+    a0.set_title(f'{ref} RFP with its points; coloured bars = the regions between points', loc='left', pad=22)
+
+    for i, (r, c) in enumerate(zip(R['regions'], rcol)):
+        y0 = -i * offset
+        a1.fill_between(R['t'], mean[i] - sem[i] + y0, mean[i] + sem[i] + y0, color=c, alpha=0.22, lw=0)
+        a1.plot(R['t'], mean[i] + y0, color=c, lw=1.5, label=f"{r['label']}  ({r['lo_um']:.0f} to {r['hi_um']:.0f} µm)")
+        if offset:
+            a1.axhline(y0, color=c, lw=0.4, ls=':')
+    if not offset:
+        a1.axhline(0, color='k', lw=0.5)
+    a1.axvline(0, color='k', lw=0.6, ls=':')
+    a1.set_xlim(R['t'][0], R['t'][-1])
+    a1.set_xlabel('time from encounter (s)')
+    a1.set_ylabel(f'{_unit(cfg)}, mean of the region' + (f'\n(regions shifted by {offset:g})' if offset else ''))
+    a1.set_title(f"{GLAB.get(group, group)}: mean ± s.e.m. across worms (n = {len(R['names'])}), one line per region"
+                 + (f', {smooth_s:g} s running mean' if smooth_s > 0 else ''), loc='left')
+    a1.legend(title='region (between points)', fontsize=8, title_fontsize=8, ncol=max(1, len(rcol) // 6 + 1),
+              loc='center left', bbox_to_anchor=(1.01, 0.5), frameon=False)
+    zsel = (R['t'] >= -abs(zoom_pre_s)) & (R['t'] <= abs(zoom_post_s))
+    for i, c in enumerate(rcol):
+        y0 = -i * offset
+        a2.plot(R['t'][zsel], mean[i][zsel] + y0, color=c, lw=1.6)
+        if offset:
+            a2.axhline(y0, color=c, lw=0.4, ls=':')
+    if not offset:
+        a2.axhline(0, color='k', lw=0.5)
+    a2.axvline(0, color='k', lw=0.6, ls=':')
+    a2.set_xlim(-abs(zoom_pre_s), abs(zoom_post_s))
+    a2.set_xlabel('time from encounter (s)')
+    a2.set_ylabel(a1.get_ylabel())
+    a2.set_title(f'zoom around the encounter ({-abs(zoom_pre_s):g} to {abs(zoom_post_s):g} s), means only',
+                 loc='left')
+    a1.axvspan(-abs(zoom_pre_s), abs(zoom_post_s), color='k', alpha=0.05, lw=0)
+
+    for i, c in enumerate(rcol):
+        a3.step(R['t'], n[i], where='mid', color=c, lw=1.0)
+    a3.axhline(cfg.kymo.min_worms, color='k', lw=0.5, ls='--')
+    a3.axvline(0, color='k', lw=0.6, ls=':')
+    a3.set_xlim(R['t'][0], R['t'][-1])
+    a3.set_ylim(0, len(R['names']) + 1)
+    a3.set_xlabel('time from encounter (s)')
+    a3.set_ylabel('worms')
+    a3.set_title(f"worms contributing at each time point, per region (of {len(R['names'])}; "
+                 f"dashed = minimum for a mean, {cfg.kymo.min_worms})", loc='left')
+    fig.tight_layout()
+    return _save(fig, f'region_traces_{group}', cfg)
 
 
 # ----------------------------------------------------------------------------- similarity between worms

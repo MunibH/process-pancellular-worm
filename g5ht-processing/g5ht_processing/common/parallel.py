@@ -15,6 +15,35 @@ def cpu_count():
     return int(os.environ.get("SLURM_CPUS_PER_TASK") or os.cpu_count() or 1)
 
 
+def memory_limit_gb():
+    """Memory granted to this Slurm task in GB (``--mem`` or ``--mem-per-cpu``), or None outside Slurm."""
+    per_node = os.environ.get("SLURM_MEM_PER_NODE")
+    if per_node:
+        return int(per_node) / 1024
+    per_cpu = os.environ.get("SLURM_MEM_PER_CPU")
+    if per_cpu:
+        return int(per_cpu) * cpu_count() / 1024
+    return None
+
+
+def memory_limited_workers(n_workers, per_worker_gb, reserve_gb=3.0, label="workers"):
+    """Cap ``n_workers`` so ``n_workers * per_worker_gb`` fits the job's memory (minus ``reserve_gb``
+    for the parent process and page cache). Without a known limit ``n_workers`` is returned as is.
+
+    Asking for more workers than the memory allows does not just slow a step down: the cgroup
+    OOM-killer SIGKILLs workers, the pool breaks and no frame ever finishes.
+    """
+    limit = memory_limit_gb()
+    if limit is None or per_worker_gb <= 0:
+        return n_workers
+    fit = max(1, int((limit - reserve_gb) // per_worker_gb))
+    if fit < n_workers:
+        print(f"[memory] {label}: {n_workers} -> {fit} workers (~{per_worker_gb:.1f} GB each, "
+              f"{limit:.0f} GB job limit); raise --mem to use every CPU", flush=True)
+        return fit
+    return n_workers
+
+
 def _terminate_executor_workers(ex):
     """Forcibly kill all worker processes of a ProcessPoolExecutor.
 
@@ -102,6 +131,7 @@ def run_parallel_frames(indices, worker_fn, n_workers, desc='frames',
         not_done = set(futures)
         last_progress = time.monotonic()
         stalled = False
+        worker_died = False
 
         try:
             while not_done:
@@ -119,7 +149,7 @@ def run_parallel_frames(indices, worker_fn, n_workers, desc='frames',
                         except concurrent.futures.process.BrokenProcessPool:
                             # A worker died; the whole pool is now broken.
                             # Leave idx unfinished and rebuild the pool.
-                            stalled = True
+                            stalled = worker_died = True
                         except Exception as e:
                             # Genuine per-frame error; leave it for a retry
                             # (its output won't exist, so it will be re-run).
@@ -127,9 +157,16 @@ def run_parallel_frames(indices, worker_fn, n_workers, desc='frames',
                                   f"{type(e).__name__}: {e}", flush=True)
                     pbar.n = len(done_indices)
                     pbar.refresh()
-                    if stalled:
-                        print("[run_parallel_frames] worker died; rebuilding "
-                              "pool for remaining frames", flush=True)
+                    if worker_died:
+                        # A worker killed from outside is almost always the Slurm
+                        # cgroup OOM-killer. Retrying at the same width just gets
+                        # killed again, so halve the pool each time.
+                        fewer = max(1, n_workers // 2)
+                        print(f"[run_parallel_frames] worker died (killed, most "
+                              f"likely out of memory: check `sacct -j $SLURM_JOB_ID` "
+                              f"for OUT_OF_MEMORY); rebuilding pool with {fewer} "
+                              f"instead of {n_workers} workers", flush=True)
+                        n_workers = fewer
                         break
                 else:
                     # No completion this interval — check the watchdog.

@@ -18,9 +18,9 @@ import pandas as pd
 import tifffile
 
 from ..common.datasets import Dataset, dataset_dir
-from ..common.elastix import read_parameter_file
+from ..common.elastix import read_parameter_file, write_parameter_file
 from ..common.nd2 import nd2_info, noise_stack, read_volume
-from ..common.parallel import cpu_count, run_parallel_frames
+from ..common.parallel import cpu_count, memory_limited_workers, run_parallel_frames
 from ..common.paths import ELASTIX_TEMPLATE_3D, NOISE_TIF
 from ..common.tifs import list_tifs, tif_indices, tif_path
 from ..config import PipelineConfig
@@ -59,6 +59,17 @@ def rigid_3d_parameter_object(num_resolutions=3):
     pm["FinalBSplineInterpolationOrder"] = ["3"]
     po.AddParameterMap(pm)
     return po
+
+
+def registration_worker_gb(stack_shape):
+    """Peak resident memory of one ``_estimate_one`` worker, in GB.
+
+    Measured 1.83 GB for a (39, 2, 512, 512) volume (82 MB as float32): elastix holds roughly 18
+    float32 copies of the volume at its peak (pyramids, B-spline coefficients, sample containers)
+    on top of ~0.4 GB of interpreter + ITK. 32 such workers do not fit the 32 GB a stage-1 job used
+    to request, which is what got them OOM-killed.
+    """
+    return 0.4 + 18 * float(np.prod(stack_shape)) * 4 / 1e9
 
 
 def _register(fixed, moving, parameter_object, threads=8, log_dir=None, index=None):
@@ -101,7 +112,7 @@ def _estimate_one(index, source_nd2, noise, align_dir, stack_shape, use_beads, f
             stack = tifffile.imread(tif_path(os.path.join(align_dir, "shear_corrected"), index)).astype(np.float32)
         params = align_channels_3d(stack, po, log_dir=log_dir, index=index)
         tmp = txt_fn + ".tmp"
-        params.WriteParameterFile(params, tmp)
+        write_parameter_file(params, tmp)
         os.replace(tmp, txt_fn)
     except Exception as e:  # a failed registration writes no .txt (reported after the pool)
         print(f"Frame {index}: {type(e).__name__}: {e}")
@@ -121,7 +132,8 @@ def estimate(ds: Dataset, cfg: PipelineConfig, *, force=False, n_jobs=None, indi
     os.makedirs(align_dir, exist_ok=True)
     noise = noise_stack(NOISE_TIF, stack_length)
     idx = list(indices) if indices is not None else list(range(num_frames))
-    n_jobs = n_jobs or cpu_count()
+    n_jobs = memory_limited_workers(n_jobs or cpu_count(), registration_worker_gb(stack_shape),
+                                    label="channel_align")
     print(f"channel alignment on {'beads ' + os.path.basename(beads) if beads else 'shear_corrected/'}: "
           f"{len(idx)} volumes, {n_jobs} workers", flush=True)
     run_parallel_frames(idx, partial(_estimate_one, source_nd2=source, noise=noise, align_dir=align_dir,
@@ -170,7 +182,7 @@ def write_median_alignment(align_dir):
     pm["Size"] = [str(v) for v in med_size]
     pm["TransformParameters"] = [f"{v:.15f}" for v in med_tp]
     po.SetParameterMap(0, pm)
-    po.WriteParameterFile(po, os.path.join(align_dir, "chan_align.txt"))
+    write_parameter_file(po, os.path.join(align_dir, "chan_align.txt"))
 
 
 def median(ds: Dataset):

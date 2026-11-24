@@ -92,13 +92,15 @@ def _frames(raw, fi, N):
     return raw[:N]
 
 
-def extract(name: str, out_dir: str | None = None, allow_v1: bool = False) -> str:
-    """Read one worm's NIR results once and write cache/kinematics/<worm>.npz (see the module docstring)."""
+def extract(name: str, out_dir: str | None = None, allow_v1: bool = False, nd2: str | None = None) -> str:
+    """Read one worm's NIR results once and write cache/kinematics/<worm>.npz (see the module docstring).
+    ``nd2``: a recording that is not in worms.csv (``name`` is then only the file name; notebook 25 uses this)."""
     import h5py
     from ..common.recording import Recording
-    from ..common.registry import ALL
 
-    nd2 = ALL[name].nd2
+    if nd2 is None:
+        from ..common.registry import ALL
+        nd2 = ALL[name].nd2
     rez, sync = nir_files(nd2)
     for f in (rez, sync):
         if not os.path.exists(f):

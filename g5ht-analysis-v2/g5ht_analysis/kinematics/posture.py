@@ -208,7 +208,7 @@ def to_volumes(x: np.ndarray, vol: np.ndarray, T: int, ok: np.ndarray | None = N
     out = np.full(shape, np.nan)
     sel = inside & ok
     if agg == 'mean':
-        xs = x[sel].reshape(sel.sum(), -1)
+        xs = x[sel].reshape(int(sel.sum()), int(np.prod(x.shape[1:], dtype=int)))   # (0, k) when nothing is valid
         s = np.zeros((T, xs.shape[1]))
         np.add.at(s, vol[sel], xs)
         with np.errstate(all='ignore'):
