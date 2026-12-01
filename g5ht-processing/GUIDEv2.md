@@ -23,6 +23,8 @@ uv run --no-sync g5ht slurm list         # steps that can be submitted as Slurm 
 
 **Required inputs**: `datasets.txt` (and/or the `.nd2`), `g5ht/g5ht-processing/resources/noise_111125.tif`, `/g5ht/g5ht-processing/models/deeplab_v3p_resnet50_20251109.pth`
 
+Edit `stack_length` variable in `/../g5ht-processing/g5ht_processing/config.py` if not 41. `stack_length` is the number of z-slices acquired per volume.
+
 1. make or edit `datasets.txt`. Store in `<path to>/g5ht/g5ht-processing/datasets.txt`
 2. make a new section `# STAGE1`
 3. list datasets that need processing (full file path), separated by new lines
