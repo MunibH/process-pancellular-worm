@@ -1,5 +1,0 @@
-runs/
-slurm/logs/*
-!slurm/logs/.gitkeep
-__pycache__/
-*.pt
