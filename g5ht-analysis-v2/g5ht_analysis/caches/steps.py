@@ -516,6 +516,18 @@ def _nr():
     return ND, NC.Config()
 
 
+def _s_xworm(w, ctx):
+    from ..xworm import channels as CH
+    from ..xworm.config import Config
+    return CH.state(w, Config())
+
+
+def _b_xworm(w, ctx):
+    from ..xworm import channels as CH
+    from ..xworm.config import Config
+    CH.extract(w, Config(), verbose=False)
+
+
 def _s_nralign(w, ctx):
     ND, cfg = _nr()
     try:
@@ -639,6 +651,10 @@ STEPS = [
          blocked_why='no preprocessed product (or an old one)',
          cost='~5 s', slurm='g5ht-analysis slurm recqc --stage build',
          note='every recording of the section, registered or not (blocked = no usable product)'),
+    Step('xworm', 'GFP and RFP alone (A-P, A-P x D-V, ring section)', '26', _worms,
+         lambda w, c: [_cache('xworm', f'{w}_chan.npz')], lambda w, c: [], _b_xworm, state=_s_xworm, optional=True,
+         cost='~1 min', slurm='g5ht-analysis slurm xworm --stage extract --all-worms',
+         note="only for notebook 26 with load.signal = 'gfp' or 'rfp'; reads the stage-A cache (~4 GB per worm)"),
     Step('g1d', 'global-signal event tables (export)', '15', _worms,
          lambda w, c: [_cache('global1d', f'{w}_zigzag.csv')], lambda w, c: [_cache('worms', f'{w}.npz')], _b_g1d,
          needs=_needs_beh, optional=True, cost='~5 s', slurm='g5ht-analysis slurm global1d --stage events --all-worms',

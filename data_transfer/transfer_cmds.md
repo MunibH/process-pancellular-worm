@@ -88,7 +88,7 @@ rsync -avhPc -m -e "$SSH" \
   $SRC/ $DST/
 # ^ NOTE: this still walks every date because "*/" matches all dirs; for strictly
 #   limited dates, use explicit date includes with "<date>/**" (below) or loop:
-for d in 20260904 20260925; do
+for d in 20261123 20261124; do
   rsync -avhPc -m -e "$SSH" --include="*/" --include="*.mp4" --exclude="*" $SRC/$d/ $DST/$d/
 done
 

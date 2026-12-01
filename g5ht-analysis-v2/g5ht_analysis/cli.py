@@ -37,6 +37,7 @@ STUDIES = {
     "flowdyn": "g5ht_analysis.flowdyn.run_flowdyn",                 # flow release / sink / kinetics of one recording (notebook 20)
     "apalign": "g5ht_analysis.apalign.run_apalign",                 # common A-P axis across worms from landmarks (notebook 22)
     "nralign": "g5ht_analysis.nralign.run_nralign",                 # nerve-ring cross-section on a common frame (notebook 23)
+    "xworm": "g5ht_analysis.xworm.run_xworm",                       # results across worms on the common frames (notebook 26)
     "caches": "g5ht_analysis.caches.run_caches",                    # every cache of notebooks 15-23 and 25 (notebook 24)
     "recqc": "g5ht_analysis.recqc.run_recqc",                       # recording QC + the saved "usable" decision (notebook 25)
     "figures": "g5ht_analysis.make_figures",                       # presentation + story figure sets

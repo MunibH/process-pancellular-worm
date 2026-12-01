@@ -9,7 +9,7 @@ that explains and shows the results. Data loading comes from `g5ht-processing` (
 Contents: [Setup](#setup) · [Layout](#layout) · [The worm registry](#the-worm-registry) · [Caches and figures](#caches-and-figures) ·
 [Running studies](#running-studies) · [Studies](#studies): 00 QC · 01 artifacts · 02 dimred · 03 normalisation/decoding ·
 04 spatiotemporal · 05 kernel decoding · 06 spatial information · 07 reversal GLM · 08 state decoding · 09 flow ·
-10 flow methods · 11 neural PDE · 12 groups · 13 volume visualisations · 14 SNR map · 15 global signal 1-D · 16 kinematics · 17 behaviour states · 18 nose bending · 19 signal vs behaviour · 20 flow dynamics · 21 flow with a rate term · 22 common A-P axis · 23 nerve-ring section · 24 build caches · 25 recording QC · [Legacy](#legacy) · [Tests](#tests) ·
+10 flow methods · 11 neural PDE · 12 groups · 13 volume visualisations · 14 SNR map · 15 global signal 1-D · 16 kinematics · 17 behaviour states · 18 nose bending · 19 signal vs behaviour · 20 flow dynamics · 21 flow with a rate term · 22 common A-P axis · 23 nerve-ring section · 24 build caches · 25 recording QC · 26 results across worms · [Legacy](#legacy) · [Tests](#tests) ·
 [Caveats](#caveats)
 
 ## if you re-ran preprocessing in g5ht-processing:
@@ -72,6 +72,7 @@ g5ht_analysis/
   nralign/    notebook 23: nerve-ring cross-section (M-L x D-V) on a common frame: A-P band + ring fit per worm (interactive tool), ring map onto worm001, signal sections pre / post encounter
   caches/     notebook 24: one ordered list of every cache step of notebooks 15-23 and 25 (status: ok / stale / missing / blocked; build)
   recqc/      notebook 25: recording QC of every preprocessed dataset (checks, full-recording figures, decision tool); the saved decision is common/usable.py
+  xworm/      notebook 26: results across worms on the common A-P axis and nerve ring: kymographs, maps, time series, per-pixel timing relative to the encounter, pre-encounter activity
   pde/        neural reaction-diffusion fits; the 1-D geometry model (legacy input)
   legacy/     verbatim pre-preprocessed.zarr code + catalogue (legacy/README.md)
   slurm/      generic launcher + per-task runner · cli.py · make_figures.py · import_caches.py
@@ -932,6 +933,99 @@ g5ht-analysis recqc --stage figures --dataset worm001
 
 Tests: `tests/test_recqc.py` (decision round trip, staleness, registry filters with unchanged defaults, checks on
 synthetic recordings, the tool driven headless incl. every tab, cohort table).
+
+### 26 Results across worms — `notebooks/26_across_worms.ipynb` (`xworm/`)
+
+Uses notebook 22's A-P maps and notebook 23's ring maps to put every worm on one clock (time from the encounter)
+and one frame (worm001's), then: A-P kymographs, A-P x D-V maps, nerve-ring maps / kymographs / time series (single
+worms and averages), and a per-pixel timing analysis that localises pre-encounter activity whatever its timing.
+Default group: g5ht.
+
+| module | what |
+|---|---|
+| `xworm/config.py` | `load` (groups, notebook-25 decision, `signal` = ratio / gfp / rfp), `time`, `filter` (extra low-pass), `baseline`, `scale`, `latency`, `style` |
+| `xworm/channels.py` | GFP and RFP alone on the three views: `extract` → `cache/xworm/<worm>_chan.npz` (from `extract.zarr`), `state`, `load` (relative fluorescence, bleach curve divided out, 0.3 Hz low-pass) |
+| `xworm/data.py` | `table(cfg)` (who is in and why not, encounter label vs product), `load(cfg, what)` → the bundle `D` (`ap`, `apdv`, `sec`, `polar`, `ang`, `rad`, `zones`, `sect`, `g`; all `(W, Tg, ...)`), `regions`, `sub`, `judge` |
+| `xworm/baseline.py` | `lowpass` (the extra low-pass, pre-encounter piece only by default), `quiet_window` (per worm, on the whole-head trace), `rebase` (x' = (1 + x) / (1 + b) - 1), `moving_mean`, `smooth` |
+| `xworm/latency.py` | `times` (one worm: amp, noise, responds, t10 / t50 / t90, rise, t_on, a_pre, pre_ratio, occ), `maps`, `pool`, `run(D, what)`, `bin_space`, `realign` |
+| `xworm/behavior.py` | signal vs behaviour after the encounter (notebook sections 11 - 13): `load` → bundle `Bh` (one record per worm on its own volume times; behaviour from notebook 25's QC cache), `stages` (raw / minus the common component / minus the delayed common component), `tuning` (behaviour by each position's own phase, time-shift chance level), `phase_kymo` (signal on the whole-head clock), `xcorr`, `encode` (held-out R2 from behaviour, from the delayed common component, `unique` = what behaviour adds), `triggered` (reversal starts), `pool_*` (across worms: sign-flip / random-rotation tests), `summary`, `synthetic` (made-up worms with a known answer) |
+| `xworm/behfig.py` | `fig_beh_windows`, `fig_beh_example`, `fig_phase_curves`, `fig_stages`, `fig_common`, `fig_phase_maps`, `fig_phase_worms`, `fig_phase_kymo`, `fig_xcorr`, `fig_encode`, `fig_rev_triggered` |
+| `xworm/osc.py` | the slow cycles themselves, no behaviour (notebook section 14): `units(Bh, 'pos' \| 'reg')` → bundle `U` (A-P positions, or the 10 regions between the notebook-22 reference points), `measures` (per place: size, cycle length three ways, rhythmicity, share in the slow band, spread of peak-to-peak times, locking / lead against the whole head, chance level from random-drift signals), `pairs` (per pair of places: phase locking + time-shift level, delay from the phase, correlations, cross-correlation peak and delay, envelope correlation), `pool_measures`, `pool_pairs` (sign-flip test of the delays), `distance`, `summary` |
+| `xworm/oscfig.py` | `fig_osc_example`, `fig_osc_traces`, `fig_osc_spectra`, `fig_osc_profiles`, `fig_osc_matrices`, `fig_osc_worms`, `fig_osc_delays`, `fig_osc_distance` |
+| `xworm/figures.py` | `fig_coverage`, `fig_baseline`, `fig_filter`, `fig_absolute` / `absolute_table`, `fig_kymo` / `_grid` / `_mean` (`what` = ap, ang, rad), `fig_traces` (g, regions, zones, sect), `fig_windows` / `_grid` (apdv, sec, polar), `fig_latency_demo` / `_check` / `_profiles` / `_maps` / `_worms`, `fig_onset_gallery` / `_summary`, `onset_table`, `core`, `fig_realigned`, `fig_relative` |
+
+```bash
+g5ht-analysis xworm                     # the worm table
+g5ht-analysis xworm --stage figures     # every figure -> figures/xworm/ (compute node: ~2 GB)
+g5ht-analysis slurm xworm --stage extract --all-worms   # GFP / RFP alone, only for --signal gfp | rfp (~1 min, ~4 GB read per worm)
+g5ht-analysis xworm --stage figures --signal gfp
+g5ht-analysis xworm --stage figures --no-beh       # without the signal-vs-behaviour and slow-cycle figures (sections 11 - 14)
+```
+
+**Decisions and pitfalls.**
+- `load.signal='gfp'` / `'rfp'` run the whole notebook on one channel (dG/G). The product holds only the ratio, so
+  the channels are cut from the stage-A cache into `cache/xworm/<worm>_chan.npz` (optional step `xworm` of notebook
+  24). On 2026-11-30 GFP gave the same picture as the ratio and RFP showed no nerve-ring band before the encounter.
+- Extra low-pass (`filter.lowpass_hz` 0.05 Hz): pre-encounter movement wiggles sit at about 0.05 - 0.25 Hz, below the
+  product's 0.3 Hz cutoff. It is applied to the pre-encounter piece only, ending `guard_s` (5 s) before the encounter,
+  with mirrored ('even') padding: filtering across the encounter, or with scipy's default 'odd' padding, spreads the
+  start of the response backward and manufactures a pre-encounter ramp (seen on worm010 / 014 / 025).
+- Worms already active when the recording starts have no quiet stretch: their dR/R is flat before the encounter
+  whatever the baseline. `fig_absolute` shows the core ratio over a reference region (A-P 40 - 80 um) with no
+  baseline in time; `baseline.scope='all'` lets the quiet window lie after the encounter.
+- Colours: signal from 0 up on a one-sided map (`style.signed=True` = two-sided); times on a two-sided map with the
+  encounter in the middle.
+- Part 2 (sections 11 - 13, `cfg.beh`): signal vs behaviour pooled across worms. Sensor worms from `beh.t_from_s`
+  (5 s) after the encounter, GFP controls (`beh.ctrl_groups`) on their whole recording beside them. Every analysis
+  runs on three stages of each A-P position: as recorded, minus the common component at the same moment, minus the
+  common component with delays allowed (±20 s). Only the third stage tests "more than one time course plus a
+  delay": a delayed copy minus the original leaves a residual that is still locked to the cycle.
+- The common component is the MEDIAN over the other positions (`beh.common`). With the mean, a signal carried by a
+  few positions leaks into it and comes back, sign reversed, at every other position (seen on the made-up worms).
+- `encode` fits "common component + behaviour" in two steps per training set (behaviour on the residual). A joint
+  ridge with one strength made `unique` negative (-0.15) wherever behaviour added nothing.
+- A phase analysis ignores amplitude: a tiny residual can be tuned. Read `fig_encode` (held-out R2) beside the
+  phase maps.
+- Worms with fewer than `beh.min_cycles` (2) slow cycles or with a position covered in less than `beh.min_cover`
+  (60 %) of the window are listed in `Bh['status']` with the reason, not analysed.
+- Part 3 (section 14, `cfg.osc`): the slow cycles on their own, for A-P positions and for the 10 landmark regions,
+  on the bundle `Bh` of Part 2 (same worms, window and band). Delay sign in every place x place matrix: + = the
+  ROW place is earlier.
+- "Is it a rhythm" is tested against random-drift signals (random walk + measurement noise with the place's
+  variance, 1- and 2-sample correlation and gaps) pushed through the same band-pass: band-passing any drift looks
+  like a wave. Rhythmicity = the FIRST side peak of the autocorrelation of the slow band (the largest value at
+  any later delay picks the 2nd or 3rd repeat; the correlation at "one period" taken from the phase is wrong
+  because the three ways of measuring the cycle length do not agree on a broad-band signal).
+- Section 15 (single cycles): `osc.cycle_bundle` (trace from `osc.cyc_from_s` = -30 s, so the encounter rise is
+  whole; sensor worms only, no minimum number of cycles) → `osc.cycles(Bc, 'head' | '<region>')` = one row per
+  cycle, found as peaks / troughs on the smoothed trace (not with the band-pass, which distorts the first rise);
+  `first_vs_later`, `oscfig.fig_cycle_traces`, `oscfig.fig_cycles`. The first cycle starts at the foot of the
+  rise (`osc.cyc_foot`), not at the lowest pre-encounter point, so its duration is not inflated.
+- No cache for the ratio signal: products + `cache/nralign` are read in about 60 s. A worm needs an A-P map and an encounter in
+  its product; without a fitted ring or an up-to-date section cache it is NaN in the ring arrays (`D['has_ring']`).
+- Time 0 is the product's encounter frame. `table` compares it with `qc/encounter.json` (`label` column). On
+  2026-11-30 eight products held an older encounter than their label (worm009, 011, 012, 017, 020, 023, 024, 026;
+  up to 67 s off) and were re-run with `g5ht preprocess --stages signal --force`. The label's `confocal_volume` is
+  the right key (it equals the NIR-sync volume for every worm); its `confocal_time_s` is on an older clock for
+  worm004 and must not be used. `nralign.data.cache_state` now reports `stale` when the cached encounter time differs
+  from the product's.
+- Baseline: one quiet window per worm (20 s stretch at the 20th percentile of the pre-encounter stretch means of
+  the whole-head trace), applied to every pixel. Per-pixel windows (`baseline.per='pixel'`) push noisy pixels up;
+  the lowest stretch (`pct=0`) follows dips. `baseline.windows` sets a worm's window by hand.
+- Re-basing happens on each worm's own grid, before mapping (mapping is linear interpolation).
+- Noise for the timing is the robust s.d. of the trace's change over 10 s (`latency.noise='diff'`): a median-based
+  s.d. over the pre-encounter period counts an early step as noise and then misses it.
+- Two times per pixel on purpose: main rise (walk back from 90 % of the response) and first active (first 5 s above
+  the active level). They differ for a worm that steps up early and rises again at the encounter.
+- First-active times depend on how long a worm was recorded before the encounter (`latency.search_from_s`).
+- Window maps use one colour limit before the encounter and another after it; kymograph grids one per panel.
+- `fig_realigned` uses only worms first active earlier than `before` (default -10 s), selected by the core trace.
+- Everything is descriptive: no chance level, no GFP control (the controls have no encounter label).
+
+Tests: `tests/test_xworm.py` (slow-cycle tools on signals with a known answer, locking and delays on the made-up worms for positions and regions; signal vs behaviour on made-up worms: the stages remove a delayed common component and keep a local signal, phase tuning and `unique` survive only where the signal is local, the sign-flip test; moving means with gaps; the extra low-pass removes wiggles without a backward leak; the quiet window finds the low stretch and re-basing recovers
+a known signal; per-pixel bias; short / missing pre-encounter periods; timing recovers known times on made-up
+traces; binning, re-alignment, pooling; the decision rule; the bundle keeps each worm on its own clock; every
+figure draws).
 
 ## Legacy
 

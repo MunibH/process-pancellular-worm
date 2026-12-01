@@ -318,8 +318,8 @@ def cache_path(worm: str, cfg: Config) -> str:
 
 
 def cache_state(worm: str, cfg: Config, rec: dict | None = None) -> str:
-    """'ok' | 'missing' | 'stale' (cut from another band or another array than the worm's current ones) |
-    'no band'."""
+    """'ok' | 'missing' | 'stale' (cut from another band or another array than the worm's current ones, or the
+    product's encounter time changed since) | 'no band'."""
     rec = rec or load_record(worm, cfg)
     if rec['band'] is None:
         return 'no band'
@@ -329,9 +329,23 @@ def cache_state(worm: str, cfg: Config, rec: dict | None = None) -> str:
     try:
         with np.load(p) as z:
             ok = same_band(tuple(z['band_px']), rec['band']) and str(z['array']) == cfg.signal.array
+            t0 = float(z['t0'])
     except Exception:  # noqa: BLE001  (unreadable cache = rebuild)
-        ok = False
-    return 'ok' if ok else 'stale'
+        return 'stale'
+    return 'ok' if ok and _same_encounter(worm, t0) else 'stale'
+
+
+def _same_encounter(worm: str, t0: float) -> bool:
+    """Is the encounter time frozen in the cache (NaN = none) still the product's? The cache keeps its own copy,
+    so a recording whose encounter was re-labelled and re-preprocessed must be cut again. True when the product
+    cannot be read (nothing to compare with)."""
+    try:
+        pp = _pp(worm)
+        enc = pp.encounter_frame
+        now = np.nan if enc is None else float(np.asarray(pp.t_s, float)[int(enc)])
+    except Exception:  # noqa: BLE001
+        return True
+    return bool((np.isnan(t0) and np.isnan(now)) or abs(t0 - now) < 1e-6)
 
 
 def extract(worm: str, cfg: Config | None = None, verbose: bool = True) -> str | None:

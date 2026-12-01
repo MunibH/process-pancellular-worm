@@ -1,8 +1,8 @@
 # g5ht-processing
 
-The data-processing pipeline for whole-brain **GRAB-5HT (g5ht)** confocal recordings of freely
+The data-processing pipeline for whole-head **GRAB-5HT (g5ht)** confocal recordings of freely
 moving *C. elegans* with simultaneous NIR behaviour imaging
-Organized in a single package, `g5ht_processing`, install with command line (`g5ht`)
+Most of the code is in a single package, `g5ht_processing`, install with command line (`g5ht`)
 
 
 ```

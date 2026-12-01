@@ -6,7 +6,7 @@ launcher, one notebook per study and a `legacy/` catalogue. Data loading comes f
 (`g5ht_processing.preproc` / `.nir`), installed as an editable dependency.
 
 * **[GUIDE.md](GUIDE.md)** — every study: the question, inputs, how to run it (locally / Slurm), caches, notebook, figures.
-* `notebooks/` — one didactic notebook per study (00 … 25).
+* `notebooks/` — one didactic notebook per study (00 … 26).
 * `g5ht-analysis --help`, `g5ht-analysis slurm list`.
 
 ```bash

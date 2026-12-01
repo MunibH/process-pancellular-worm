@@ -25,10 +25,16 @@ class NoseAnnotator:
     
     Usage (in a notebook cell with %matplotlib widget):
         annotator = NoseAnnotator(nd2_paths)
+
+    auto_advance / advance_step set the initial state of the "Auto-advance" controls: when on
+    (default), clicking the nose jumps forward by ``advance_step`` frames (default 50) so a
+    recording can be labelled at regular intervals without scrolling.
     """
 
-    def __init__(self, nd2_paths):
+    def __init__(self, nd2_paths, auto_advance=True, advance_step=50):
         self.nd2_paths = nd2_paths
+        self._auto_advance_init = bool(auto_advance)
+        self._advance_step_init = max(1, int(advance_step))
         self.dataset_idx = 0
         self.annotations = {}  # {frame: (nose_y, nose_x)}
         self.label = None
@@ -103,10 +109,27 @@ class NoseAnnotator:
         )
         self.tgl_oriented.observe(self._on_toggle_oriented, names='value')
 
+        # Auto-advance: after a click places the nose, jump forward by N frames.
+        self.chk_advance = widgets.Checkbox(
+            value=self._auto_advance_init, description='Auto-advance after click',
+            indent=False, layout=widgets.Layout(width='190px'),
+            tooltip='After clicking the nose, jump forward by the given number of frames.',
+        )
+        self.int_advance = widgets.BoundedIntText(
+            value=self._advance_step_init, min=1, max=1_000_000, step=1,
+            description='by frames:', layout=widgets.Layout(width='170px'),
+            tooltip='Number of frames to jump after each click.',
+        )
+        self.int_advance.disabled = not self.chk_advance.value
+        self.chk_advance.observe(
+            lambda ch: setattr(self.int_advance, 'disabled', not ch['new']), names='value')
+        advance_row = widgets.HBox([self.chk_advance, self.int_advance])
+
         nav_row = widgets.HBox([btn_prev, btn_next, btn_save, btn_del])
         flip_row = widgets.HBox([self.btn_prev_flip, self.btn_next_flip,
                                  self.tgl_oriented, self.flip_label])
-        self.ui = widgets.VBox([self.info_label, self.slider, nav_row, flip_row, self.annot_label])
+        self.ui = widgets.VBox([self.info_label, self.slider, nav_row, advance_row, flip_row,
+                                self.annot_label])
         display(self.ui)
 
         self.fig.canvas.mpl_connect('button_press_event', self._on_click)
@@ -351,9 +374,21 @@ class NoseAnnotator:
         ny, nx = int(round(event.ydata)), int(round(event.xdata))
         frame = self.slider.value
         self.annotations[frame] = (ny, nx)
+
+        if self.chk_advance.value:
+            # Auto-advance: jump forward by N frames (clamped to the last frame). The slider
+            # change redraws, so only redraw here when there is nowhere left to go.
+            target = min(frame + max(1, int(self.int_advance.value)), self.slider.max)
+            if target != frame:
+                self.slider.value = target
+                self._update_annot_label(f'Annotated frame {frame} → jumped to frame {target}')
+            else:
+                self._draw_frame(frame)
+                self._update_annot_label(f'Annotated frame {frame} (last frame)')
+            return
+
         self._draw_frame(frame)
-    
-        # If this is a flagged frame, jump to the next one
+        # Auto-advance off: if this is a flagged frame, jump to the next flagged one
         if frame in self.flagged_frames:
             self._jump_flip(+1)
 

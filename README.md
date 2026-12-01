@@ -1,4 +1,13 @@
 
+# key issues with current datasets that could probably be resolved with improving registration or collecting new data
+1. recording length too short
+2. no good baseline period, because pre-encounter activation already there when recording starts
+3. anterior/posterior registration errors
+4. body wall registration errors
+5. pick relatively bright worms that are appropriate age
+   1. consistentcy in age is probably important
+
+
 # 2026-11-02
 This is likely outdated, see the `README` and `GUIDE` files in `g5ht-processing/` which now holds all the data processing code
 
