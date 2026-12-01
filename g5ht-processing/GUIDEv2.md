@@ -1,4 +1,4 @@
-Processing pipeline for pan-cellular grab-5HT & RFP freely moving confocal & NIR recordings
+# Processing pipeline for pan-cellular grab-5HT & RFP freely moving confocal & NIR recordings
 
 The raw confocal data is stored as `.nd2` and raw NIR data is stored at `.h5` file
 
@@ -10,9 +10,18 @@ You also need ~200GB of storage space per processed recording. You can delete in
 
 A lot of files are hard to visualize in VScode, terminal, etc, so I have a bunch of bulk transfer commands in `g5ht/data_transfer/transfer_cmds.md` that are useful to copy data to my local pc. I use windows and msys so i'm guessing all the commands work with mac/linux as well, but haven't tested
 
+# 0. Setup
+
+```bash
+cd ~/path to process-pancellular-worm/g5ht-processing
+uv sync --frozen                         # once; python 3.12 env in .venv
+uv run --no-sync g5ht --help             # the command line
+uv run --no-sync g5ht slurm list         # steps that can be submitted as Slurm arrays
+```
+
 # 1. STAGE1
 
-**Required inputs**: the `.nd2`, `g5ht/g5ht-processing/resources/noise_111125.tif`
+**Required inputs**: `datasets.txt` (and/or the `.nd2`), `g5ht/g5ht-processing/resources/noise_111125.tif`, `/g5ht/g5ht-processing/models/deeplab_v3p_resnet50_20251109.pth`
 
 1. make or edit `datasets.txt`. Store in `<path to>/g5ht/g5ht-processing/datasets.txt`
 2. make a new section `# STAGE1`
@@ -21,7 +30,7 @@ A lot of files are hard to visualize in VScode, terminal, etc, so I have a bunch
 4. in terminal, `cd <path to>/g5ht/g5ht-processing`
 5. Run stage 1: `uv run --no-sync g5ht slurm stage1`
    1. schedules/runs stage 1 on engaging for all datasets listed in `# STAGE1` by default
-   2. takes about 5 hours
+   2. takes about 4 hours
    3. performs noise subtraction & shear correction → channel alignment → bleach correction → max intensity projection over Z → focus tracking → MIP segmentation → spline.
    4. view status/log in `<path to>/g5ht/g5ht-processing/slurm/logs/g5ht_stage1_<jobid>.out/err`
    5. view outputs in `path/to/dataset/<dataset>/<output files and directories stored here>`
@@ -86,7 +95,7 @@ Improvements still need to be made for the most anterior and posterior portions 
 - `registered_finetuned/`: registered volumes using wholistic. one `.tif` per volume
 
 ---
-**The confocal processing steps are now complete. You can optionally generate validation plots & movies, convert the data to `zarr` arrays, process NIR data, manually label ROIs, and label the encounter frame. See below**
+**The confocal processing steps are now complete. You can optionally generate validation plots & movies, convert the registered_finetuned data to `zarr` arrays, process NIR data, manually label ROIs, and label the encounter frame. See below**
 ---
 
 
@@ -102,6 +111,9 @@ convert .tifs into .zarr. easier to work with, quicker load times
 2. `uv run --no-sync g5ht slurm validate`
 
 # PROCESS NIR DATA
+Required inputs:  `/home/munib/code/g5ht/g5ht-processing/models/worm_segmentation_best_weights_FINETUNED.pt`
+
+
 1. Add finetuned datasets to `NIR` in datasets.txt
 2. `uv run --no-sync g5ht slurm nir`
 
